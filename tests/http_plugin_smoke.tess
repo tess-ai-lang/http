@@ -1,0 +1,433 @@
+// Tess.Http L2 插件导出层冒烟校验（仓库根目录运行：tessc run tests/http_plugin_smoke.tess）
+// 说明：tessc 的 `test` 命令不加载宿主插件清单，故以可执行校验程序形式提供。
+// 单线程回环：利用 listen backlog 使 connect 在 accept 之前即可完成。
+// Tess 借用只能出现在函数参数中，这里用小包装函数把值参数转成 &String 调用插件。
+
+import plugin::tess_http;
+
+fn expect_int(r: Result<Int, Error>, ctx: String) -> Int {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn expect_bytes(r: Result<[UInt8], Error>, ctx: String) -> [UInt8] {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn expect_bool(r: Result<Bool, Error>, ctx: String) -> Bool {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn expect_text(r: Result<String, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn expect_unit(r: Result<Unit, Error>, ctx: String) -> Unit {
+    match (r) {
+        case ok(_) => {
+            return;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn expect_text_err(r: Result<String, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+}
+
+// ---- 值参数包装 ----
+
+fn uenc(t: String) -> String {
+    return expect_text(tess_http::url_encode(&t), "url_encode");
+}
+
+fn udec(t: String) -> Result<String, Error> {
+    return tess_http::url_decode(&t);
+}
+
+fn scheme(u: String) -> String {
+    return expect_text(tess_http::url_parse_scheme(&u), "url_parse_scheme");
+}
+
+fn uhost(u: String) -> String {
+    return expect_text(tess_http::url_parse_host(&u), "url_parse_host");
+}
+
+fn uport(u: String) -> Int {
+    return expect_int(tess_http::url_parse_port(&u), "url_parse_port");
+}
+
+fn upath(u: String) -> String {
+    return expect_text(tess_http::url_parse_path(&u), "url_parse_path");
+}
+
+fn uquery(u: String) -> String {
+    return expect_text(tess_http::url_parse_query(&u), "url_parse_query");
+}
+
+fn qget(q: String, n: String) -> String {
+    return expect_text(tess_http::query_get(&q, &n), "query_get");
+}
+
+fn dport(s: String) -> Int {
+    return expect_int(tess_http::default_port(&s), "default_port");
+}
+
+fn mvalid(m: String) -> Bool {
+    return expect_bool(tess_http::method_is_valid(&m), "method_is_valid");
+}
+
+fn hget(h: String, n: String) -> String {
+    return expect_text(tess_http::header_get(&h, &n), "header_get");
+}
+
+fn hhas(h: String, n: String) -> Bool {
+    return expect_bool(tess_http::header_has(&h, &n), "header_has");
+}
+
+fn hset(h: String, n: String, v: String) -> String {
+    return expect_text(tess_http::header_set(&h, &n, &v), "header_set");
+}
+
+fn build_request(m: String, u: String, h: String, b: String) -> Result<String, Error> {
+    return tess_http::build_request(&m, &u, &h, &b);
+}
+
+fn build_get(u: String, h: String) -> Result<String, Error> {
+    return tess_http::build_get(&u, &h);
+}
+
+fn build_response(status: Int, reason: String, h: String, b: String) -> Result<String, Error> {
+    return tess_http::build_response(status, &reason, &h, &b);
+}
+
+fn request_url(m: String, u: String, h: String, b: String, timeout_ms: Int) -> Result<String, Error> {
+    return tess_http::request_url(&m, &u, &h, &b, timeout_ms);
+}
+
+fn get(url: String, h: String, timeout_ms: Int) -> Result<String, Error> {
+    return tess_http::get(&url, &h, timeout_ms);
+}
+
+fn rmethod(r: String) -> String {
+    return expect_text(tess_http::request_method(&r), "request_method");
+}
+
+fn rpath(r: String) -> String {
+    return expect_text(tess_http::request_path(&r), "request_path");
+}
+
+fn rquery(r: String) -> String {
+    return expect_text(tess_http::request_query(&r), "request_query");
+}
+
+fn rheader(r: String, n: String) -> String {
+    return expect_text(tess_http::request_header(&r, &n), "request_header");
+}
+
+fn rbody(r: String) -> Result<String, Error> {
+    return tess_http::request_body(&r);
+}
+
+fn rstatus(r: String) -> Result<Int, Error> {
+    return tess_http::response_status(&r);
+}
+
+fn rreason(r: String) -> String {
+    return expect_text(tess_http::response_reason(&r), "response_reason");
+}
+
+fn resp_header(r: String, n: String) -> String {
+    return expect_text(tess_http::response_header(&r, &n), "response_header");
+}
+
+fn resp_body(r: String) -> Result<String, Error> {
+    return tess_http::response_body(&r);
+}
+
+fn b64decode(t: String) -> Result<String, Error> {
+    return tess_http::base64_decode(&t);
+}
+
+fn b64encode(data: &[UInt8]) -> String {
+    return expect_text(tess_http::base64_encode(data), "base64_encode");
+}
+
+fn string_bytes(t: String) -> [UInt8] {
+    return expect_bytes(tess_http::string_to_bytes(&t), "string_to_bytes");
+}
+
+fn bytes_string(data: &[UInt8]) -> String {
+    return expect_text(tess_http::bytes_to_string(data), "bytes_to_string");
+}
+
+fn chunk_dec(t: String) -> Result<String, Error> {
+    return tess_http::decode_chunked(&t);
+}
+
+fn chunk_enc(t: String) -> String {
+    return expect_text(tess_http::encode_chunked(&t), "encode_chunked");
+}
+
+fn is_timeout_msg(t: String) -> Bool {
+    return expect_bool(tess_http::is_timeout(&t), "is_timeout");
+}
+
+fn is_kind_msg(t: String, k: String) -> Bool {
+    return expect_bool(tess_http::is_error_kind(&t, &k), "is_error_kind");
+}
+
+fn is_invalid_arg_msg(t: String) -> Bool {
+    return expect_bool(tess_http::is_invalid_argument(&t), "is_invalid_argument");
+}
+
+fn is_protocol_err_msg(t: String) -> Bool {
+    return expect_bool(tess_http::is_protocol_error(&t), "is_protocol_error");
+}
+
+fn is_unsupported_msg(t: String) -> Bool {
+    return expect_bool(tess_http::is_unsupported_scheme(&t), "is_unsupported_scheme");
+}
+
+fn connect(host: String, port: Int, timeout_ms: Int) -> Result<Int, Error> {
+    return tess_http::client_connect(&host, port, timeout_ms);
+}
+
+fn send_request(stream: Int, request: String, timeout_ms: Int) -> Result<Int, Error> {
+    return tess_http::client_send_request(stream, &request, timeout_ms);
+}
+
+fn listen(host: String, port: Int) -> Result<Int, Error> {
+    return tess_http::server_listen(&host, port);
+}
+
+fn write_response(stream: Int, response: String, timeout_ms: Int) -> Result<Unit, Error> {
+    return tess_http::server_write_response(stream, &response, timeout_ms);
+}
+
+fn respond(stream: Int, status: Int, headers: String, body: String, timeout_ms: Int) -> Result<Unit, Error> {
+    return tess_http::server_respond(stream, status, &headers, &body, timeout_ms);
+}
+
+fn basic_auth(user: String, pass: String) -> String {
+    return expect_text(tess_http::basic_auth_header(&user, &pass), "basic_auth_header");
+}
+
+fn stext(code: Int) -> String {
+    return expect_text(tess_http::status_text(code), "status_text");
+}
+
+fn s_success(code: Int) -> Bool {
+    return expect_bool(tess_http::status_is_success(code), "status_is_success");
+}
+
+fn close_stream(stream: Int) -> Unit {
+    expect_unit(tess_http::server_close_stream(stream), "server_close_stream");
+    return;
+}
+
+fn close_listener(listener: Int) -> Unit {
+    expect_unit(tess_http::server_close_listener(listener), "server_close_listener");
+    return;
+}
+
+fn close_client(stream: Int) -> Unit {
+    expect_unit(tess_http::client_close(stream), "client_close");
+    return;
+}
+
+// ---- 检查项 ----
+
+fn check_metadata() -> Unit {
+    assert(expect_text(tess_http::package_name(), "package_name") == "tess.http", "package name");
+    assert(expect_text(tess_http::package_version(), "package_version").len() > 0, "package version");
+    assert(expect_text(tess_http::package_platform(), "package_platform").contains("x64"), "package platform");
+    assert(expect_int(tess_http::default_timeout_ms(), "default_timeout_ms") == 10000, "default timeout");
+    assert(expect_int(tess_http::max_response_size(), "max_response_size") == 16777216, "max response size");
+    assert(expect_text(tess_http::default_user_agent(), "default_user_agent").starts_with("tess.http/"), "user agent");
+    return;
+}
+
+fn check_protocol_exports() -> Unit {
+    let encoded = uenc("hello world");
+    assert(encoded == "hello%20world", "url encode");
+    let decoded = expect_text(udec(encoded), "url decode");
+    assert(decoded == "hello world", "url decode value");
+    assert(scheme("http://example.com/a?x=1") == "http", "scheme");
+    assert(uhost("http://example.com:8080/a") == "example.com", "host");
+    assert(uport("http://example.com:8080/a") == 8080, "port");
+    assert(upath("http://example.com/a?x=1") == "/a", "path");
+    assert(uquery("http://example.com/a?x=1") == "x=1", "query");
+    assert(qget("?a=1&b=hello+world", "b") == "hello world", "query get");
+    assert(dport("http") == 80, "default port");
+    assert(stext(200) == "OK", "status text");
+    assert(s_success(204), "status success");
+    assert(mvalid("GET"), "method valid");
+
+    let headers = hset("", "Content-Type", "text/plain");
+    assert(hget(headers, "content-type") == "text/plain", "header get");
+    assert(hhas(headers, "Content-Type"), "header has");
+
+    let req = expect_text(build_get("http://example.com/p?x=1", headers), "build_get");
+    assert(req.starts_with("GET /p?x=1 HTTP/1.1\r\n"), "request line");
+    assert(req.contains("Host: example.com\r\n"), "host header");
+    assert(rmethod(req) == "GET", "request method");
+    assert(rpath(req) == "/p", "request path");
+    assert(rquery(req) == "x=1", "request query");
+
+    let resp = expect_text(build_response(201, "", headers, "created"), "build_response");
+    assert(expect_int(rstatus(resp), "response status") == 201, "status code");
+    assert(rreason(resp) == "Created", "reason");
+    assert(expect_text(resp_body(resp), "response body") == "created", "response body");
+    assert(resp_header(resp, "content-type") == "text/plain", "response header");
+
+    let decoded_text = expect_text(b64decode("aGVsbG8="), "base64 decode");
+    assert(decoded_text == "hello", "base64 text decode");
+    let bytes = string_bytes("hello");
+    assert(bytes_string(&bytes) == "hello", "bytes round trip");
+    assert(b64encode(&bytes) == "aGVsbG8=", "base64 encode");
+    assert(basic_auth("user", "pass") == "Basic dXNlcjpwYXNz", "basic auth");
+
+    let chunked = chunk_enc("hello");
+    assert(chunked == "5\r\nhello\r\n0\r\n\r\n", "encode chunked");
+    assert(expect_text(chunk_dec(chunked), "decode chunked") == "hello", "decode chunked");
+
+    assert(is_timeout_msg("timeout: recv timed out"), "is_timeout");
+    assert(is_kind_msg("timeout: recv timed out", "timeout"), "is_error_kind");
+    assert(is_invalid_arg_msg("invalid argument: bad"), "is_invalid_argument");
+    assert(is_protocol_err_msg("protocol error: bad"), "is_protocol_error");
+    return;
+}
+
+fn check_errors() -> Unit {
+    let msg = expect_text_err(get("https://example.com/secure", "", 1000), "https get");
+    assert(is_unsupported_msg(msg), "https unsupported scheme");
+    assert(msg.contains("TLS not supported"), "https error detail");
+
+    let msg2 = expect_text_err(request_url("GET", "ftp://example.com/file", "", "", 1000), "ftp request");
+    assert(is_unsupported_msg(msg2), "ftp unsupported scheme");
+
+    match (connect("127.0.0.1", 0, 1000)) {
+        case ok(_) => {
+            panic("port 0 must fail");
+        }
+        case err(e) => {
+            assert(is_invalid_arg_msg(e.message), "invalid port");
+        }
+    }
+    return;
+}
+
+fn port_of_addr(addr: String) -> Int {
+    let parts = addr.split(":");
+    let last = parts[parts.len() - 1];
+    match (last.parse_int()) {
+        case some(v) => {
+            return v;
+        }
+        case none => {
+            panic(format("invalid listener address: {}", addr));
+        }
+    }
+}
+
+fn check_loopback() -> Unit {
+    let listener = expect_int(listen("127.0.0.1", 0), "server_listen");
+    let addr = expect_text(tess_http::server_local_addr(listener), "server_local_addr");
+    let port = port_of_addr(addr);
+    assert(port > 0, "bound port");
+
+    let client = expect_int(connect("127.0.0.1", port, 3000), "client_connect");
+    let url = format("http://127.0.0.1:{}/echo?x=1", port);
+    let headers = hset("", "Content-Type", "text/plain");
+    let request = expect_text(build_request("POST", url, headers, "hello"), "build_request");
+    let sent = expect_int(send_request(client, request, 3000), "client_send_request");
+    assert(sent == request.len(), "sent all bytes");
+
+    let server_side = expect_int(tess_http::server_accept(listener, 3000), "server_accept");
+    let received = expect_text(tess_http::server_read_request(server_side, 3000), "server_read_request");
+    assert(rmethod(received) == "POST", "received method");
+    assert(rpath(received) == "/echo", "received path");
+    assert(rquery(received) == "x=1", "received query");
+    assert(expect_text(rbody(received), "received body") == "hello", "received body");
+    assert(rheader(received, "content-type") == "text/plain", "received header");
+
+    let response = expect_text(build_response(200, "", headers, "pong"), "server response build");
+    expect_unit(write_response(server_side, response, 3000), "server_write_response");
+    close_stream(server_side);
+
+    let client_response = expect_text(tess_http::client_read_response(client, 3000), "client_read_response");
+    assert(expect_int(rstatus(client_response), "client response status") == 200, "response status");
+    assert(expect_text(resp_body(client_response), "client response body") == "pong", "response body");
+    assert(resp_header(client_response, "content-type") == "text/plain", "response header");
+    close_client(client);
+    close_listener(listener);
+    return;
+}
+
+fn check_loopback_server_respond() -> Unit {
+    let listener = expect_int(listen("127.0.0.1", 0), "server_listen 2");
+    let addr = expect_text(tess_http::server_local_addr(listener), "server_local_addr 2");
+    let port = port_of_addr(addr);
+    let client = expect_int(connect("127.0.0.1", port, 3000), "client_connect 2");
+    let request = expect_text(build_get(format("http://127.0.0.1:{}/", port), ""), "build_get 2");
+    expect_int(send_request(client, request, 3000), "client_send_request 2");
+    let server_side = expect_int(tess_http::server_accept(listener, 3000), "server_accept 2");
+    let received = expect_text(tess_http::server_read_request(server_side, 3000), "server_read_request 2");
+    assert(rmethod(received) == "GET", "GET received");
+
+    let headers = hset("", "Content-Type", "text/plain");
+    expect_unit(respond(server_side, 200, headers, "ok", 3000), "server_respond");
+    close_stream(server_side);
+    let client_response = expect_text(tess_http::client_read_response(client, 3000), "client_read_response 2");
+    assert(expect_text(resp_body(client_response), "client response body 2") == "ok", "respond body");
+    close_client(client);
+    close_listener(listener);
+    return;
+}
+
+fn main() -> Result<Unit, Error> {
+    check_metadata();
+    check_protocol_exports();
+    check_errors();
+    check_loopback();
+    check_loopback_server_respond();
+    print("http plugin smoke: ok\n");
+    return ok(());
+}

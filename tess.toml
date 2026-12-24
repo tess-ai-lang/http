@@ -1,0 +1,100 @@
+[package]
+name = "tess_http"
+version = "0.1.0"
+
+[lib]
+kind = "cdylib"
+root = "src/http/tess.http.tess"
+abi = "c"
+abi-version = 1
+
+[lib.exports]
+package_name = { symbol = "tess_http_package_name" }
+package_version = { symbol = "tess_http_package_version" }
+package_platform = { symbol = "tess_http_package_platform" }
+default_timeout_ms = { symbol = "tess_http_default_timeout_ms" }
+max_response_size = { symbol = "tess_http_max_response_size" }
+default_user_agent = { symbol = "tess_http_default_user_agent" }
+is_error_kind = { symbol = "tess_http_is_error_kind" }
+is_timeout = { symbol = "tess_http_is_timeout" }
+is_invalid_argument = { symbol = "tess_http_is_invalid_argument" }
+is_protocol_error = { symbol = "tess_http_is_protocol_error" }
+is_unsupported_scheme = { symbol = "tess_http_is_unsupported_scheme" }
+is_closed = { symbol = "tess_http_is_closed" }
+is_connection_refused = { symbol = "tess_http_is_connection_refused" }
+string_to_bytes = { symbol = "tess_http_string_to_bytes" }
+bytes_to_string = { symbol = "tess_http_bytes_to_string" }
+url_encode = { symbol = "tess_http_url_encode" }
+url_decode = { symbol = "tess_http_url_decode" }
+url_parse_scheme = { symbol = "tess_http_url_parse_scheme" }
+url_parse_host = { symbol = "tess_http_url_parse_host" }
+url_parse_port = { symbol = "tess_http_url_parse_port" }
+url_parse_path = { symbol = "tess_http_url_parse_path" }
+url_parse_query = { symbol = "tess_http_url_parse_query" }
+url_parse_fragment = { symbol = "tess_http_url_parse_fragment" }
+url_build = { symbol = "tess_http_url_build" }
+default_port = { symbol = "tess_http_default_port" }
+query_get = { symbol = "tess_http_query_get" }
+status_text = { symbol = "tess_http_status_text" }
+status_is_informational = { symbol = "tess_http_status_is_informational" }
+status_is_success = { symbol = "tess_http_status_is_success" }
+status_is_redirect = { symbol = "tess_http_status_is_redirect" }
+status_is_client_error = { symbol = "tess_http_status_is_client_error" }
+status_is_server_error = { symbol = "tess_http_status_is_server_error" }
+method_is_valid = { symbol = "tess_http_method_is_valid" }
+header_get = { symbol = "tess_http_header_get" }
+header_has = { symbol = "tess_http_header_has" }
+header_set = { symbol = "tess_http_header_set" }
+header_remove = { symbol = "tess_http_header_remove" }
+build_request = { symbol = "tess_http_build_request" }
+build_get = { symbol = "tess_http_build_get" }
+build_post = { symbol = "tess_http_build_post" }
+build_response = { symbol = "tess_http_build_response" }
+build_text_response = { symbol = "tess_http_build_text_response" }
+request_method = { symbol = "tess_http_request_method" }
+request_target = { symbol = "tess_http_request_target" }
+request_version = { symbol = "tess_http_request_version" }
+request_path = { symbol = "tess_http_request_path" }
+request_query = { symbol = "tess_http_request_query" }
+request_headers = { symbol = "tess_http_request_headers" }
+request_header = { symbol = "tess_http_request_header" }
+request_body = { symbol = "tess_http_request_body" }
+response_status = { symbol = "tess_http_response_status" }
+response_version = { symbol = "tess_http_response_version" }
+response_reason = { symbol = "tess_http_response_reason" }
+response_headers = { symbol = "tess_http_response_headers" }
+response_header = { symbol = "tess_http_response_header" }
+response_body = { symbol = "tess_http_response_body" }
+decode_chunked = { symbol = "tess_http_decode_chunked" }
+encode_chunked = { symbol = "tess_http_encode_chunked" }
+base64_encode = { symbol = "tess_http_base64_encode" }
+base64_decode = { symbol = "tess_http_base64_decode" }
+base64_decode_text = { symbol = "tess_http_base64_decode_text" }
+basic_auth_header = { symbol = "tess_http_basic_auth_header" }
+client_connect = { symbol = "tess_http_client_connect" }
+client_send_request = { symbol = "tess_http_client_send_request" }
+client_read_response = { symbol = "tess_http_client_read_response" }
+client_close = { symbol = "tess_http_client_close" }
+request = { symbol = "tess_http_request" }
+request_url = { symbol = "tess_http_request_url" }
+get = { symbol = "tess_http_get" }
+post = { symbol = "tess_http_post" }
+put = { symbol = "tess_http_put" }
+patch = { symbol = "tess_http_patch" }
+delete = { symbol = "tess_http_delete" }
+head = { symbol = "tess_http_head" }
+server_listen = { symbol = "tess_http_server_listen" }
+server_local_addr = { symbol = "tess_http_server_local_addr" }
+server_accept = { symbol = "tess_http_server_accept" }
+server_read_request = { symbol = "tess_http_server_read_request" }
+server_write_response = { symbol = "tess_http_server_write_response" }
+server_respond = { symbol = "tess_http_server_respond" }
+server_respond_text = { symbol = "tess_http_server_respond_text" }
+server_close_stream = { symbol = "tess_http_server_close_stream" }
+server_close_listener = { symbol = "tess_http_server_close_listener" }
+
+[build]
+plugin-mode = "static"
+
+[plugins.tess_http]
+tlb = "dist/tess.http.0.1.0.tlb"

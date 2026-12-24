@@ -1,0 +1,260 @@
+// Tess.Http HTTP 插件示例项目（独立 L2 插件宿主，单入口 + 子命令）
+// 运行（在 examples 目录下，需先生成同目录的 tess.http.0.1.0.tlb）：
+//   tessc run src/main.tess -- url-encode "a b"
+//   tessc run src/main.tess -- url-decode "a%20b"
+//   tessc run src/main.tess -- parse-url "http://example.com:8080/a?x=1"
+//   tessc run src/main.tess -- status 200
+//   tessc run src/main.tess -- get http://127.0.0.1:8080/ [timeout_ms]
+//   tessc run src/main.tess -- serve [port]
+//   tessc run src/main.tess -- demo
+
+import std::cli;
+import plugin::tess_http;
+
+fn print_usage() -> Unit {
+    eprintln("usage: tess_http_examples <command> [args]");
+    eprintln("  url-encode <text>                 URL percent-encode text");
+    eprintln("  url-decode <text>                 URL percent-decode text");
+    eprintln("  parse-url <url>                   Parse URL components");
+    eprintln("  status <code>                     Print status reason phrase and class");
+    eprintln("  get <url> [timeout_ms]            Send HTTP GET request and print response");
+    eprintln("  serve [port]                      Start a minimal HTTP echo server (default 8080)");
+    eprintln("  demo                              Run a self-contained loopback demo");
+    return;
+}
+
+fn parse_port(text: String) -> Result<Int, Error> {
+    match (text.parse_int()) {
+        case some(v) => {
+            if (v < 0 || v > 65535) {
+                return err(Error::new("port out of range"));
+            }
+            return ok(v);
+        }
+        case none => {
+            return err(Error::new("invalid port"));
+        }
+    }
+}
+
+fn cmd_url_encode(args: [String]) -> Result<Unit, Error> {
+    if (args.len() < 3) {
+        return err(Error::new("usage: url-encode <text>"));
+    }
+    let text = args[2];
+    let encoded = tess_http::url_encode(&text)?;
+    print(format("{}\n", encoded));
+    return ok(());
+}
+
+fn cmd_url_decode(args: [String]) -> Result<Unit, Error> {
+    if (args.len() < 3) {
+        return err(Error::new("usage: url-decode <text>"));
+    }
+    let text = args[2];
+    let decoded = tess_http::url_decode(&text)?;
+    print(format("{}\n", decoded));
+    return ok(());
+}
+
+fn cmd_parse_url(args: [String]) -> Result<Unit, Error> {
+    if (args.len() < 3) {
+        return err(Error::new("usage: parse-url <url>"));
+    }
+    let url = args[2];
+    let scheme = tess_http::url_parse_scheme(&url)?;
+    let host = tess_http::url_parse_host(&url)?;
+    let port = tess_http::url_parse_port(&url)?;
+    let path = tess_http::url_parse_path(&url)?;
+    let query = tess_http::url_parse_query(&url)?;
+    let fragment = tess_http::url_parse_fragment(&url)?;
+    print(format("scheme   : {}\n", scheme));
+    print(format("host     : {}\n", host));
+    print(format("port     : {}\n", port));
+    print(format("path     : {}\n", path));
+    print(format("query    : {}\n", query));
+    print(format("fragment : {}\n", fragment));
+    return ok(());
+}
+
+fn cmd_status(args: [String]) -> Result<Unit, Error> {
+    if (args.len() < 3) {
+        return err(Error::new("usage: status <code>"));
+    }
+    let code = parse_port(args[2])?;
+    let text = tess_http::status_text(code)?;
+    let success = tess_http::status_is_success(code)?;
+    let redirect = tess_http::status_is_redirect(code)?;
+    let client_error = tess_http::status_is_client_error(code)?;
+    let server_error = tess_http::status_is_server_error(code)?;
+    print(format("{} {}\n", code, text));
+    print(format("success={} redirect={} client_error={} server_error={}\n", success, redirect, client_error, server_error));
+    return ok(());
+}
+
+fn cmd_get(args: [String]) -> Result<Unit, Error> {
+    if (args.len() < 3) {
+        return err(Error::new("usage: get <url> [timeout_ms]"));
+    }
+    let url = args[2];
+    var timeout_ms = 10000;
+    if (args.len() >= 4) {
+        timeout_ms = parse_port(args[3])?;
+        if (timeout_ms <= 0) {
+            timeout_ms = 10000;
+        }
+    }
+    let empty = "";
+    let response = tess_http::get(&url, &empty, timeout_ms)?;
+    let status = tess_http::response_status(&response)?;
+    let reason = tess_http::response_reason(&response)?;
+    let body = tess_http::response_body(&response)?;
+    print(format("HTTP {} {}\n", status, reason));
+    print(format("body ({} bytes):\n{}\n", body.len(), body));
+    return ok(());
+}
+
+fn handle_request(stream: Int) -> Result<Unit, Error> {
+    let request = tess_http::server_read_request(stream, 10000)?;
+    let method = tess_http::request_method(&request)?;
+    let path = tess_http::request_path(&request)?;
+    let query = tess_http::request_query(&request)?;
+    let body = tess_http::request_body(&request)?;
+    print(format("{} {} query='{}' body='{}'\n", method, path, query, body));
+    let empty = "";
+    let content_type = "Content-Type".to_string();
+    let text_plain = "text/plain; charset=utf-8".to_string();
+    let headers = tess_http::header_set(&empty, &content_type, &text_plain)?;
+    let payload = format("method={}\npath={}\nquery={}\nbody={}\n", method, path, query, body);
+    tess_http::server_respond(stream, 200, &headers, &payload, 10000)?;
+    tess_http::server_close_stream(stream)?;
+    return ok(());
+}
+
+fn cmd_serve(args: [String]) -> Result<Unit, Error> {
+    var port = 8080;
+    if (args.len() >= 3) {
+        port = parse_port(args[2])?;
+    }
+    let host = "127.0.0.1";
+    let listener = tess_http::server_listen(&host, port)?;
+    let addr = tess_http::server_local_addr(listener)?;
+    print(format("listening on {}\n", addr));
+    var running = true;
+    while (running) {
+        let ar = tess_http::server_accept(listener, 60000);
+        match (ar) {
+            case ok(stream) => {
+                let hr = handle_request(stream);
+                match (hr) {
+                    case ok(_) => {}
+                    case err(e) => {
+                        eprintln(format("request error: {}\n", e.message));
+                        tess_http::server_close_stream(stream)?;
+                    }
+                }
+            }
+            case err(e) => {
+                let msg = e.message;
+                if (tess_http::is_timeout(&msg)?) {
+                    print("accept timeout, still listening\n");
+                } else {
+                    eprintln(format("accept error: {}\n", msg));
+                    running = false;
+                }
+            }
+        }
+    }
+    tess_http::server_close_listener(listener)?;
+    return ok(());
+}
+
+fn cmd_demo() -> Result<Unit, Error> {
+    let host = "127.0.0.1";
+    let listener = tess_http::server_listen(&host, 0)?;
+    let addr = tess_http::server_local_addr(listener)?;
+    let parts = addr.split(":");
+    let port_text = parts[parts.len() - 1];
+    var port = 0;
+    match (port_text.parse_int()) {
+        case some(v) => {
+            port = v;
+        }
+        case none => {
+            return err(Error::new("invalid listener address"));
+        }
+    }
+    print(format("demo listener: {}\n", addr));
+
+    let client = tess_http::client_connect(&host, port, 3000)?;
+    let url = format("http://127.0.0.1:{}/hello?name=tess", port);
+    let empty = "";
+    let content_type = "Content-Type".to_string();
+    let text_plain = "text/plain".to_string();
+    let headers = tess_http::header_set(&empty, &content_type, &text_plain)?;
+    let method_post = "POST".to_string();
+    let demo_body = "demo body".to_string();
+    let request = tess_http::build_request(&method_post, &url, &headers, &demo_body)?;
+    print(format("request:\n{}", request));
+    let sent = tess_http::client_send_request(client, &request, 3000)?;
+    print(format("sent {} bytes\n", sent));
+
+    let server_side = tess_http::server_accept(listener, 3000)?;
+    let received = tess_http::server_read_request(server_side, 3000)?;
+    let method = tess_http::request_method(&received)?;
+    let req_path = tess_http::request_path(&received)?;
+    let req_query = tess_http::request_query(&received)?;
+    let req_body = tess_http::request_body(&received)?;
+    print(format("server got: {} {} ? {} body='{}'\n", method, req_path, req_query, req_body));
+
+    let empty2 = "";
+    let content_type2 = "Content-Type".to_string();
+    let text_plain2 = "text/plain; charset=utf-8".to_string();
+    let response_headers = tess_http::header_set(&empty2, &content_type2, &text_plain2)?;
+    let response_body_text = "hello from tess.http".to_string();
+    tess_http::server_respond(server_side, 200, &response_headers, &response_body_text, 3000)?;
+    tess_http::server_close_stream(server_side)?;
+
+    let response = tess_http::client_read_response(client, 3000)?;
+    let status = tess_http::response_status(&response)?;
+    let reason = tess_http::response_reason(&response)?;
+    let response_body = tess_http::response_body(&response)?;
+    print(format("client got: HTTP {} {}\n", status, reason));
+    print(format("client body: {}\n", response_body));
+    tess_http::client_close(client)?;
+    tess_http::server_close_listener(listener)?;
+    print("demo: ok\n");
+    return ok(());
+}
+
+fn main() -> Result<Unit, Error> {
+    let args = cli::args();
+    if (args.len() < 2) {
+        print_usage();
+        return err(Error::new("missing command"));
+    }
+    let command = args[1];
+    if (command == "url-encode") {
+        return cmd_url_encode(args);
+    }
+    if (command == "url-decode") {
+        return cmd_url_decode(args);
+    }
+    if (command == "parse-url") {
+        return cmd_parse_url(args);
+    }
+    if (command == "status") {
+        return cmd_status(args);
+    }
+    if (command == "get") {
+        return cmd_get(args);
+    }
+    if (command == "serve") {
+        return cmd_serve(args);
+    }
+    if (command == "demo") {
+        return cmd_demo();
+    }
+    print_usage();
+    return err(Error::new(format("unknown command: {}", command)));
+}

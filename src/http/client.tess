@@ -1,0 +1,266 @@
+// Tess.Http 客户端模块（基于 Tess.Net 流 API）
+//
+// 依赖：net/tess.net.tess（构建期由 deploy/build.ps1 从 tess.net .tlb 解包到同目录 net/ 下）。
+// 提供 HTTP/1.1 明文客户端：
+// - 低层：impl_connect / impl_send_request / impl_read_response / impl_close；
+// - 单次请求：impl_request / impl_request_bytes / impl_request_url；
+// - 便捷函数：impl_get / impl_post / impl_put / impl_patch / impl_delete / impl_head。
+// 不支持 TLS：https 与其它非 http 协议返回 unsupported scheme 错误。
+
+import "http.tess" as http;
+import "net/tess.net.tess" as net;
+
+// ---- 内部：字节检索与响应边界 ----
+
+fn find_bytes(haystack: [UInt8], needle: [UInt8], from: Int) -> Int {
+    let nlen = needle.len();
+    if (nlen == 0) {
+        return from;
+    }
+    var i = from;
+    while (i + nlen <= haystack.len()) {
+        var matched = true;
+        var j = 0;
+        while (j < nlen) {
+            if (haystack[i + j] != needle[j]) {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if (matched) {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn header_end_of(buf: [UInt8]) -> Int {
+    let crlf: [UInt8] = [13u8, 10u8, 13u8, 10u8];
+    let idx = find_bytes(buf, crlf, 0);
+    if (idx >= 0) {
+        return idx + 4;
+    }
+    let lflf: [UInt8] = [10u8, 10u8];
+    let idx2 = find_bytes(buf, lflf, 0);
+    if (idx2 >= 0) {
+        return idx2 + 2;
+    }
+    return -1;
+}
+
+fn content_length_of_headers(header_text: String) -> Int {
+    let name = "Content-Length".to_string();
+    let value = http::header_get(&header_text, &name);
+    if (value.len() == 0) {
+        return -1;
+    }
+    match (value.parse_int()) {
+        case some(v) => {
+            if (v < 0) {
+                return -1;
+            }
+            return v;
+        }
+        case none => {
+            return -1;
+        }
+    }
+}
+
+fn headers_are_chunked(header_text: String) -> Bool {
+    let name = "Transfer-Encoding".to_string();
+    let value = http::header_get(&header_text, &name).to_lower();
+    return value.contains("chunked");
+}
+
+fn chunked_complete(body_bytes: [UInt8]) -> Bool {
+    let text = http::bytes_to_string(&body_bytes);
+    match (http::decode_chunked(&text)) {
+        case ok(_) => {
+            return true;
+        }
+        case err(_) => {
+            return false;
+        }
+    }
+}
+
+// ---- 导出：低层客户端 ----
+
+/// 连接 HTTP 服务器（TCP，带连接超时），返回流句柄。
+pub fn impl_connect(host: &String, port: Int, timeout_ms: Int) -> Result<Int, Error> {
+    if (port <= 0 || port > 65535) {
+        return err(Error::new("invalid argument: port must be 1..65535"));
+    }
+    return net::tcp_connect_timeout(host, port, timeout_ms);
+}
+
+/// 发送完整请求报文（UTF-8），返回发送字节数。
+pub fn impl_send_request(stream: Int, request_text: &String, timeout_ms: Int) -> Result<Int, Error> {
+    let bytes = http::string_to_bytes(request_text);
+    let wr = net::stream_write_all_timeout(stream, &bytes, timeout_ms);
+    match (wr) {
+        case ok(_) => {
+            return ok(bytes.len());
+        }
+        case err(e) => {
+            return err(e);
+        }
+    }
+}
+
+/// 读取完整响应（按 Content-Length / chunked / 连接关闭边界），返回原始字节。
+pub fn impl_read_response_bytes(stream: Int, timeout_ms: Int) -> Result<[UInt8], Error> {
+    var buf: [UInt8] = [];
+    var header_end = -1;
+    var content_length = -1;
+    var chunked = false;
+    while (true) {
+        let read_result = net::stream_read_timeout(stream, 8192, timeout_ms);
+        match (read_result) {
+            case ok(payload_handle) => {
+                let data = net::payload_bytes(payload_handle);
+                net::payload_release(payload_handle);
+                if (data.len() == 0) {
+                    return ok(buf);
+                }
+                for (b in data) {
+                    buf.push(b);
+                }
+                if (header_end < 0) {
+                    header_end = header_end_of(buf);
+                    if (header_end > 0) {
+                        let head_bytes = buf.slice(0, header_end);
+                        let head_text = http::bytes_to_string(&head_bytes);
+                        content_length = content_length_of_headers(head_text);
+                        chunked = headers_are_chunked(head_text);
+                    }
+                }
+                if (header_end > 0) {
+                    if (chunked) {
+                        let body_bytes = buf.slice(header_end, buf.len());
+                        if (chunked_complete(body_bytes)) {
+                            return ok(buf);
+                        }
+                    } else if (content_length >= 0) {
+                        if (buf.len() >= header_end + content_length) {
+                            return ok(buf);
+                        }
+                    }
+                }
+            }
+            case err(e) => {
+                if (buf.len() > 0) {
+                    return ok(buf);
+                }
+                return err(e);
+            }
+        }
+    }
+    return ok(buf);
+}
+
+/// 读取完整响应并解码为字符串（UTF-8；二进制响应请使用 impl_read_response_bytes）。
+pub fn impl_read_response(stream: Int, timeout_ms: Int) -> Result<String, Error> {
+    let bytes = impl_read_response_bytes(stream, timeout_ms)?;
+    return ok(http::bytes_to_string(&bytes));
+}
+
+/// 关闭客户端流（幂等）。
+pub fn impl_close(stream: Int) -> Unit {
+    net::stream_close(stream);
+    return;
+}
+
+// ---- 导出：单次请求 ----
+
+/// 建立连接→发送请求→读取响应→关闭连接，返回响应原始字节。
+pub fn impl_request_bytes(host: &String, port: Int, request_data: &[UInt8], timeout_ms: Int) -> Result<[UInt8], Error> {
+    let stream = impl_connect(host, port, timeout_ms)?;
+    let wr = net::stream_write_all_timeout(stream, request_data, timeout_ms);
+    match (wr) {
+        case ok(_) => {}
+        case err(e) => {
+            impl_close(stream);
+            return err(e);
+        }
+    }
+    let result = impl_read_response_bytes(stream, timeout_ms);
+    impl_close(stream);
+    return result;
+}
+
+/// 建立连接→发送请求→读取响应→关闭连接，返回响应文本。
+pub fn impl_request(host: &String, port: Int, request_text: &String, timeout_ms: Int) -> Result<String, Error> {
+    let bytes = http::string_to_bytes(request_text);
+    let resp = impl_request_bytes(host, port, &bytes, timeout_ms)?;
+    return ok(http::bytes_to_string(&resp));
+}
+
+/// 解析 URL 后发送请求：仅支持 http 明文；https 返回 unsupported scheme 错误。
+pub fn impl_request_url(method: &String, url: &String, headers: &String, body: &String, timeout_ms: Int) -> Result<String, Error> {
+    let scheme = http::url_parse_scheme(url);
+    if (scheme.len() == 0) {
+        return err(Error::new("invalid argument: url requires scheme"));
+    }
+    if (scheme == "https") {
+        return err(Error::new("unsupported scheme: https (TLS not supported)"));
+    }
+    if (scheme != "http") {
+        return err(Error::new(format("unsupported scheme: {}", scheme)));
+    }
+    let host = http::url_parse_host(url);
+    if (host.len() == 0) {
+        return err(Error::new("invalid argument: url requires host"));
+    }
+    var port = http::url_parse_port(url);
+    if (port <= 0) {
+        port = http::default_port(&scheme);
+    }
+    if (port <= 0 || port > 65535) {
+        return err(Error::new("invalid argument: port must be 1..65535"));
+    }
+    let req = http::build_request(method, url, headers, body)?;
+    return impl_request(&host, port, &req, timeout_ms);
+}
+
+/// 发送 GET 请求并返回响应文本。
+pub fn impl_get(url: &String, headers: &String, timeout_ms: Int) -> Result<String, Error> {
+    let method = "GET".to_string();
+    let body = "";
+    return impl_request_url(&method, url, headers, &body, timeout_ms);
+}
+
+/// 发送 POST 请求并返回响应文本。
+pub fn impl_post(url: &String, headers: &String, body: &String, timeout_ms: Int) -> Result<String, Error> {
+    let method = "POST".to_string();
+    return impl_request_url(&method, url, headers, body, timeout_ms);
+}
+
+/// 发送 PUT 请求并返回响应文本。
+pub fn impl_put(url: &String, headers: &String, body: &String, timeout_ms: Int) -> Result<String, Error> {
+    let method = "PUT".to_string();
+    return impl_request_url(&method, url, headers, body, timeout_ms);
+}
+
+/// 发送 PATCH 请求并返回响应文本。
+pub fn impl_patch(url: &String, headers: &String, body: &String, timeout_ms: Int) -> Result<String, Error> {
+    let method = "PATCH".to_string();
+    return impl_request_url(&method, url, headers, body, timeout_ms);
+}
+
+/// 发送 DELETE 请求并返回响应文本。
+pub fn impl_delete(url: &String, headers: &String, timeout_ms: Int) -> Result<String, Error> {
+    let method = "DELETE".to_string();
+    let body = "";
+    return impl_request_url(&method, url, headers, &body, timeout_ms);
+}
+
+/// 发送 HEAD 请求并返回响应文本。
+pub fn impl_head(url: &String, headers: &String, timeout_ms: Int) -> Result<String, Error> {
+    let method = "HEAD".to_string();
+    let body = "";
+    return impl_request_url(&method, url, headers, &body, timeout_ms);
+}

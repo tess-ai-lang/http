@@ -1,0 +1,569 @@
+// Tess.Http L2 插件根模块（多文件插件源码，直接维护）
+//
+// 本文件与同目录的 http.tess（纯协议层）、client.tess（客户端）、server.tess（服务端辅助）
+// 共同构成 L2 插件源码：作为 [lib] root 与独立 .tlb 插件库的构建入口；
+// 版本（package_version）与平台（package_platform）字面量在本文件内直接维护。
+// 网络底座：client.tess / server.tess 通过 import "net/tess.net.tess" 调用 Tess.Net 导出；
+// 构建时由 deploy/build.ps1 从 tess.net .tlb 解包 net 源码到同目录 net/ 后编译（产物自包含）。
+// 平台：net 的 win / posix .tlb 内统一含 src/win.tess 入口，HTTP 源码无需平台分支；
+// POSIX 构建时由 deploy/build.ps1 同步 package_platform 字面量为 posix-x64。
+// 约定：
+// - 导出函数通过 http:: / client:: / server:: 限定调用底层实现；
+// - 导出函数签名须满足 Tess v0.6.7 L2 插件的 FFI 安全类型集（不使用结构体/枚举作导出类型）；
+// - 导出层参数一律复制后再下传，避免跨 FFI 借用语义问题。
+
+import "http.tess" as http;
+import "client.tess" as client;
+import "server.tess" as server;
+
+const DEFAULT_TIMEOUT_MS: Int = 10000;
+const MAX_RESPONSE_SIZE: Int = 16777216;
+
+// ---- 内部：参数复制 ----
+
+fn plugin_copy_text(text: &String) -> String {
+    return text.to_string();
+}
+
+fn plugin_copy_bytes(data: &[UInt8]) -> [UInt8] {
+    var out: [UInt8] = [];
+    var i = 0;
+    while (i < data.len()) {
+        out.push(data[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn plugin_is_error_kind(message: String, kind: String) -> Bool {
+    return message.starts_with(kind + ": ");
+}
+
+// ---- 导出：元数据 ----
+
+/// 组件包名称。
+pub fn package_name() -> String {
+    return "tess.http";
+}
+
+/// 组件包版本（本文件内直接维护）。
+pub fn package_version() -> String {
+    return "0.1.0";
+}
+
+/// 组件包目标平台（本文件内直接维护）。
+pub fn package_platform() -> String {
+    return "win-x64";
+}
+
+/// 默认超时时间（毫秒）。
+pub fn default_timeout_ms() -> Int {
+    return DEFAULT_TIMEOUT_MS;
+}
+
+/// 单次响应读取缓冲区上限（16 MiB）。
+pub fn max_response_size() -> Int {
+    return MAX_RESPONSE_SIZE;
+}
+
+/// 默认 User-Agent 值。
+pub fn default_user_agent() -> String {
+    return "tess.http/0.1.0";
+}
+
+// ---- 导出：错误判定 ----
+
+/// 错误消息是否属于指定类别（`{kind}: {detail}` 前缀匹配）。
+pub fn is_error_kind(message: &String, kind: &String) -> Bool {
+    return plugin_is_error_kind(plugin_copy_text(message), plugin_copy_text(kind));
+}
+
+/// 是否为超时错误。
+pub fn is_timeout(message: &String) -> Bool {
+    return plugin_is_error_kind(plugin_copy_text(message), "timeout");
+}
+
+/// 是否为参数非法。
+pub fn is_invalid_argument(message: &String) -> Bool {
+    return plugin_is_error_kind(plugin_copy_text(message), "invalid argument");
+}
+
+/// 是否为协议解析错误。
+pub fn is_protocol_error(message: &String) -> Bool {
+    return plugin_is_error_kind(plugin_copy_text(message), "protocol error");
+}
+
+/// 是否为不支持的协议（如 https）。
+pub fn is_unsupported_scheme(message: &String) -> Bool {
+    return plugin_is_error_kind(plugin_copy_text(message), "unsupported scheme");
+}
+
+/// 是否为连接/句柄已关闭。
+pub fn is_closed(message: &String) -> Bool {
+    return plugin_is_error_kind(plugin_copy_text(message), "closed");
+}
+
+/// 是否为连接被拒绝。
+pub fn is_connection_refused(message: &String) -> Bool {
+    return plugin_is_error_kind(plugin_copy_text(message), "connection refused");
+}
+
+// ---- 导出：字符串与字节工具 ----
+
+/// 将字符串按 UTF-8 字节展开为字节数组。
+pub fn string_to_bytes(text: &String) -> [UInt8] {
+    let value = plugin_copy_text(text);
+    return http::string_to_bytes(&value);
+}
+
+/// 将字节数组按 UTF-8 解码为字符串（非法序列替换为 U+FFFD）。
+pub fn bytes_to_string(data: &[UInt8]) -> String {
+    let bytes = plugin_copy_bytes(data);
+    return http::bytes_to_string(&bytes);
+}
+
+// ---- 导出：URL ----
+
+/// 对文本做 URL 百分比编码（保留 RFC 3986 unreserved 字符）。
+pub fn url_encode(text: &String) -> String {
+    let value = plugin_copy_text(text);
+    return http::url_encode(&value);
+}
+
+/// 对 URL 百分比编码文本解码。
+pub fn url_decode(text: &String) -> Result<String, Error> {
+    let value = plugin_copy_text(text);
+    return http::url_decode(&value);
+}
+
+/// URL 协议名（小写；无协议时为空字符串）。
+pub fn url_parse_scheme(url: &String) -> String {
+    let value = plugin_copy_text(url);
+    return http::url_parse_scheme(&value);
+}
+
+/// URL 主机名（IPv6 去除方括号，去 userinfo）。
+pub fn url_parse_host(url: &String) -> String {
+    let value = plugin_copy_text(url);
+    return http::url_parse_host(&value);
+}
+
+/// URL 显式端口（未写或非法时为 0）。
+pub fn url_parse_port(url: &String) -> Int {
+    let value = plugin_copy_text(url);
+    return http::url_parse_port(&value);
+}
+
+/// URL 路径部分（无路径时为 `/`）。
+pub fn url_parse_path(url: &String) -> String {
+    let value = plugin_copy_text(url);
+    return http::url_parse_path(&value);
+}
+
+/// URL 查询串（不含 `?`）。
+pub fn url_parse_query(url: &String) -> String {
+    let value = plugin_copy_text(url);
+    return http::url_parse_query(&value);
+}
+
+/// URL 片段（不含 `#`）。
+pub fn url_parse_fragment(url: &String) -> String {
+    let value = plugin_copy_text(url);
+    return http::url_parse_fragment(&value);
+}
+
+/// 由各部分组成 URL（端口为 0 或默认端口时省略）。
+pub fn url_build(scheme: &String, host: &String, port: Int, path: &String) -> String {
+    let s = plugin_copy_text(scheme);
+    let h = plugin_copy_text(host);
+    let p = plugin_copy_text(path);
+    return http::url_build(&s, &h, port, &p);
+}
+
+/// 协议的默认端口（http=80，https=443，其它为 0）。
+pub fn default_port(scheme: &String) -> Int {
+    let s = plugin_copy_text(scheme);
+    return http::default_port(&s);
+}
+
+/// 从查询串中读取指定参数（值做 URL 解码；不存在返回空字符串）。
+pub fn query_get(query: &String, name: &String) -> String {
+    let q = plugin_copy_text(query);
+    let n = plugin_copy_text(name);
+    return http::query_get(&q, &n);
+}
+
+// ---- 导出：状态码与方法 ----
+
+/// 状态码对应的标准原因短语（未知状态码返回 `Unknown`）。
+pub fn status_text(code: Int) -> String {
+    return http::status_text(code);
+}
+
+pub fn status_is_informational(code: Int) -> Bool {
+    return http::status_is_informational(code);
+}
+
+pub fn status_is_success(code: Int) -> Bool {
+    return http::status_is_success(code);
+}
+
+pub fn status_is_redirect(code: Int) -> Bool {
+    return http::status_is_redirect(code);
+}
+
+pub fn status_is_client_error(code: Int) -> Bool {
+    return http::status_is_client_error(code);
+}
+
+pub fn status_is_server_error(code: Int) -> Bool {
+    return http::status_is_server_error(code);
+}
+
+/// 方法名是否为合法 HTTP token。
+pub fn method_is_valid(method: &String) -> Bool {
+    let value = plugin_copy_text(method);
+    return http::method_is_valid(&value);
+}
+
+// ---- 导出：头部读写 ----
+
+/// 读取头部块中指定头的值（名字大小写不敏感；不存在返回空字符串）。
+pub fn header_get(headers: &String, name: &String) -> String {
+    let h = plugin_copy_text(headers);
+    let n = plugin_copy_text(name);
+    return http::header_get(&h, &n);
+}
+
+/// 头部块中是否存在指定头。
+pub fn header_has(headers: &String, name: &String) -> Bool {
+    let h = plugin_copy_text(headers);
+    let n = plugin_copy_text(name);
+    return http::header_has(&h, &n);
+}
+
+/// 设置头部（同名替换，不存在则追加），返回规范化的 CRLF 头部块。
+pub fn header_set(headers: &String, name: &String, value: &String) -> String {
+    let h = plugin_copy_text(headers);
+    let n = plugin_copy_text(name);
+    let v = plugin_copy_text(value);
+    return http::header_set(&h, &n, &v);
+}
+
+/// 删除指定头（大小写不敏感），返回规范化的 CRLF 头部块。
+pub fn header_remove(headers: &String, name: &String) -> String {
+    let h = plugin_copy_text(headers);
+    let n = plugin_copy_text(name);
+    return http::header_remove(&h, &n);
+}
+
+// ---- 导出：请求/响应构建 ----
+
+/// 构建完整 HTTP/1.1 请求报文（自动补齐 Host、Content-Length、Connection: close）。
+pub fn build_request(method: &String, url: &String, headers: &String, body: &String) -> Result<String, Error> {
+    let m = plugin_copy_text(method);
+    let u = plugin_copy_text(url);
+    let h = plugin_copy_text(headers);
+    let b = plugin_copy_text(body);
+    return http::build_request(&m, &u, &h, &b);
+}
+
+/// 构建 GET 请求报文。
+pub fn build_get(url: &String, headers: &String) -> Result<String, Error> {
+    let u = plugin_copy_text(url);
+    let h = plugin_copy_text(headers);
+    return http::build_get(&u, &h);
+}
+
+/// 构建 POST 请求报文。
+pub fn build_post(url: &String, headers: &String, body: &String) -> Result<String, Error> {
+    let u = plugin_copy_text(url);
+    let h = plugin_copy_text(headers);
+    let b = plugin_copy_text(body);
+    return http::build_post(&u, &h, &b);
+}
+
+/// 构建完整 HTTP/1.1 响应报文（自动补齐 Content-Length 与 Connection: close）。
+pub fn build_response(status: Int, reason: &String, headers: &String, body: &String) -> Result<String, Error> {
+    let r = plugin_copy_text(reason);
+    let h = plugin_copy_text(headers);
+    let b = plugin_copy_text(body);
+    return http::build_response(status, &r, &h, &b);
+}
+
+/// 构建 `text/plain; charset=utf-8` 文本响应报文。
+pub fn build_text_response(status: Int, body: &String) -> Result<String, Error> {
+    let b = plugin_copy_text(body);
+    return http::build_text_response(status, &b);
+}
+
+// ---- 导出：请求解析 ----
+
+/// 请求方法。
+pub fn request_method(request: &String) -> String {
+    let r = plugin_copy_text(request);
+    return http::request_method(&r);
+}
+
+/// 请求目标（`/path?query`）。
+pub fn request_target(request: &String) -> String {
+    let r = plugin_copy_text(request);
+    return http::request_target(&r);
+}
+
+/// 请求版本。
+pub fn request_version(request: &String) -> String {
+    let r = plugin_copy_text(request);
+    return http::request_version(&r);
+}
+
+/// 请求路径。
+pub fn request_path(request: &String) -> String {
+    let r = plugin_copy_text(request);
+    return http::request_path(&r);
+}
+
+/// 请求查询串。
+pub fn request_query(request: &String) -> String {
+    let r = plugin_copy_text(request);
+    return http::request_query(&r);
+}
+
+/// 请求头部块。
+pub fn request_headers(request: &String) -> String {
+    let r = plugin_copy_text(request);
+    return http::request_headers(&r);
+}
+
+/// 读取请求中指定头的值。
+pub fn request_header(request: &String, name: &String) -> String {
+    let r = plugin_copy_text(request);
+    let n = plugin_copy_text(name);
+    return http::request_header(&r, &n);
+}
+
+/// 读取请求体（chunked 自动解码）。
+pub fn request_body(request: &String) -> Result<String, Error> {
+    let r = plugin_copy_text(request);
+    return http::request_body(&r);
+}
+
+// ---- 导出：响应解析 ----
+
+/// 解析响应状态行并返回状态码。
+pub fn response_status(response: &String) -> Result<Int, Error> {
+    let r = plugin_copy_text(response);
+    return http::response_status(&r);
+}
+
+/// 响应版本。
+pub fn response_version(response: &String) -> String {
+    let r = plugin_copy_text(response);
+    return http::response_version(&r);
+}
+
+/// 响应原因短语。
+pub fn response_reason(response: &String) -> String {
+    let r = plugin_copy_text(response);
+    return http::response_reason(&r);
+}
+
+/// 响应头部块。
+pub fn response_headers(response: &String) -> String {
+    let r = plugin_copy_text(response);
+    return http::response_headers(&r);
+}
+
+/// 读取响应中指定头的值。
+pub fn response_header(response: &String, name: &String) -> String {
+    let r = plugin_copy_text(response);
+    let n = plugin_copy_text(name);
+    return http::response_header(&r, &n);
+}
+
+/// 读取响应体（chunked 自动解码；Content-Length 存在时按长度截取）。
+pub fn response_body(response: &String) -> Result<String, Error> {
+    let r = plugin_copy_text(response);
+    return http::response_body(&r);
+}
+
+// ---- 导出：传输编码与认证 ----
+
+/// 解码 `Transfer-Encoding: chunked` 消息体。
+pub fn decode_chunked(body: &String) -> Result<String, Error> {
+    let b = plugin_copy_text(body);
+    return http::decode_chunked(&b);
+}
+
+/// 将文本编码为单个 chunk 的 chunked 消息体。
+pub fn encode_chunked(body: &String) -> String {
+    let b = plugin_copy_text(body);
+    return http::encode_chunked(&b);
+}
+
+/// 标准 Base64 编码（带 `=` 填充）。
+pub fn base64_encode(data: &[UInt8]) -> String {
+    let bytes = plugin_copy_bytes(data);
+    return http::base64_encode(&bytes);
+}
+
+/// 标准 Base64 解码（跳过空白；非法字符/长度返回 invalid argument），结果按 UTF-8 转为字符串。
+pub fn base64_decode(text: &String) -> Result<String, Error> {
+    let value = plugin_copy_text(text);
+    let bytes = http::base64_decode(&value)?;
+    return ok(http::bytes_to_string(&bytes));
+}
+
+/// 标准 Base64 解码并按 UTF-8 转为字符串（`base64_decode` 的别名）。
+pub fn base64_decode_text(text: &String) -> Result<String, Error> {
+    let value = plugin_copy_text(text);
+    let bytes = http::base64_decode(&value)?;
+    return ok(http::bytes_to_string(&bytes));
+}
+
+/// 构建 Basic 认证头值（`Basic <base64(username:password)>`）。
+pub fn basic_auth_header(username: &String, password: &String) -> String {
+    let u = plugin_copy_text(username);
+    let p = plugin_copy_text(password);
+    return http::basic_auth_header(&u, &p);
+}
+
+// ---- 导出：客户端 ----
+
+/// 连接 HTTP 服务器（TCP，带连接超时），返回流句柄。
+pub fn client_connect(host: &String, port: Int, timeout_ms: Int) -> Result<Int, Error> {
+    let h = plugin_copy_text(host);
+    return client::impl_connect(&h, port, timeout_ms);
+}
+
+/// 发送完整请求报文（UTF-8），返回发送字节数。
+pub fn client_send_request(stream: Int, request: &String, timeout_ms: Int) -> Result<Int, Error> {
+    let r = plugin_copy_text(request);
+    return client::impl_send_request(stream, &r, timeout_ms);
+}
+
+/// 读取完整响应并解码为字符串。
+pub fn client_read_response(stream: Int, timeout_ms: Int) -> Result<String, Error> {
+    return client::impl_read_response(stream, timeout_ms);
+}
+
+/// 关闭客户端流。
+pub fn client_close(stream: Int) -> Unit {
+    client::impl_close(stream);
+    return;
+}
+
+/// 建立连接→发送请求→读取响应→关闭连接，返回响应文本。
+pub fn request(host: &String, port: Int, request_text: &String, timeout_ms: Int) -> Result<String, Error> {
+    let h = plugin_copy_text(host);
+    let r = plugin_copy_text(request_text);
+    return client::impl_request(&h, port, &r, timeout_ms);
+}
+
+/// 解析 URL 后发送请求（仅支持 http 明文；https 返回 unsupported scheme 错误）。
+pub fn request_url(method: &String, url: &String, headers: &String, body: &String, timeout_ms: Int) -> Result<String, Error> {
+    let m = plugin_copy_text(method);
+    let u = plugin_copy_text(url);
+    let h = plugin_copy_text(headers);
+    let b = plugin_copy_text(body);
+    return client::impl_request_url(&m, &u, &h, &b, timeout_ms);
+}
+
+/// 发送 GET 请求并返回响应文本。
+pub fn get(url: &String, headers: &String, timeout_ms: Int) -> Result<String, Error> {
+    let u = plugin_copy_text(url);
+    let h = plugin_copy_text(headers);
+    return client::impl_get(&u, &h, timeout_ms);
+}
+
+/// 发送 POST 请求并返回响应文本。
+pub fn post(url: &String, headers: &String, body: &String, timeout_ms: Int) -> Result<String, Error> {
+    let u = plugin_copy_text(url);
+    let h = plugin_copy_text(headers);
+    let b = plugin_copy_text(body);
+    return client::impl_post(&u, &h, &b, timeout_ms);
+}
+
+/// 发送 PUT 请求并返回响应文本。
+pub fn put(url: &String, headers: &String, body: &String, timeout_ms: Int) -> Result<String, Error> {
+    let u = plugin_copy_text(url);
+    let h = plugin_copy_text(headers);
+    let b = plugin_copy_text(body);
+    return client::impl_put(&u, &h, &b, timeout_ms);
+}
+
+/// 发送 PATCH 请求并返回响应文本。
+pub fn patch(url: &String, headers: &String, body: &String, timeout_ms: Int) -> Result<String, Error> {
+    let u = plugin_copy_text(url);
+    let h = plugin_copy_text(headers);
+    let b = plugin_copy_text(body);
+    return client::impl_patch(&u, &h, &b, timeout_ms);
+}
+
+/// 发送 DELETE 请求并返回响应文本。
+pub fn delete(url: &String, headers: &String, timeout_ms: Int) -> Result<String, Error> {
+    let u = plugin_copy_text(url);
+    let h = plugin_copy_text(headers);
+    return client::impl_delete(&u, &h, timeout_ms);
+}
+
+/// 发送 HEAD 请求并返回响应文本。
+pub fn head(url: &String, headers: &String, timeout_ms: Int) -> Result<String, Error> {
+    let u = plugin_copy_text(url);
+    let h = plugin_copy_text(headers);
+    return client::impl_head(&u, &h, timeout_ms);
+}
+
+// ---- 导出：服务端 ----
+
+/// 监听 TCP 端口，返回监听器句柄。
+pub fn server_listen(host: &String, port: Int) -> Result<Int, Error> {
+    let h = plugin_copy_text(host);
+    return server::impl_listen(&h, port);
+}
+
+/// 监听器实际绑定地址（`ip:port`）。
+pub fn server_local_addr(listener: Int) -> Result<String, Error> {
+    return server::impl_local_addr(listener);
+}
+
+/// 带超时接受一个连接，返回流句柄。
+pub fn server_accept(listener: Int, timeout_ms: Int) -> Result<Int, Error> {
+    return server::impl_accept(listener, timeout_ms);
+}
+
+/// 读取一条完整 HTTP 请求并解码为字符串。
+pub fn server_read_request(stream: Int, timeout_ms: Int) -> Result<String, Error> {
+    return server::impl_read_request(stream, timeout_ms);
+}
+
+/// 发送完整响应报文文本。
+pub fn server_write_response(stream: Int, response: &String, timeout_ms: Int) -> Result<Unit, Error> {
+    let r = plugin_copy_text(response);
+    return server::impl_write_response(stream, &r, timeout_ms);
+}
+
+/// 构建并发送响应（status + headers + body）。
+pub fn server_respond(stream: Int, status: Int, headers: &String, body: &String, timeout_ms: Int) -> Result<Unit, Error> {
+    let h = plugin_copy_text(headers);
+    let b = plugin_copy_text(body);
+    return server::impl_respond(stream, status, &h, &b, timeout_ms);
+}
+
+/// 构建并发送 `text/plain; charset=utf-8` 响应。
+pub fn server_respond_text(stream: Int, status: Int, body: &String, timeout_ms: Int) -> Result<Unit, Error> {
+    let b = plugin_copy_text(body);
+    return server::impl_respond_text(stream, status, &b, timeout_ms);
+}
+
+/// 关闭连接流。
+pub fn server_close_stream(stream: Int) -> Unit {
+    server::impl_close_stream(stream);
+    return;
+}
+
+/// 关闭监听器。
+pub fn server_close_listener(listener: Int) -> Unit {
+    server::impl_close_listener(listener);
+    return;
+}

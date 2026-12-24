@@ -1,0 +1,292 @@
+// Tess.Http 纯协议层测试（仓库根目录运行：tessc test tests/http_protocol_test.tess）
+// 直接导入源码模块，不依赖 net 与插件清单。
+
+import "../src/http/http.tess" as http;
+
+fn ok_text(r: Result<String, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn ok_int(r: Result<Int, Error>, ctx: String) -> Int {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn ok_bytes(r: Result<[UInt8], Error>, ctx: String) -> [UInt8] {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn expect_err_bytes(r: Result<[UInt8], Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error, got ok", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+}
+
+fn expect_err_text(r: Result<String, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(v) => {
+            panic(format("{}: expected error, got ok", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+}
+
+test "url encode and decode" {
+    let raw = "a b/c?d=e&f+g";
+    let encoded = http::url_encode(&raw);
+    assert(encoded == "a%20b%2Fc%3Fd%3De%26f%2Bg", "encodes reserved chars");
+    let decoded = ok_text(http::url_decode(&encoded), "url_decode");
+    assert(decoded == raw, "round trip");
+
+    let unicode = "你好";
+    let uenc = http::url_encode(&unicode);
+    assert(uenc == "%E4%BD%A0%E5%A5%BD", "utf-8 percent encoding");
+    assert(ok_text(http::url_decode(&uenc), "url_decode utf8") == unicode, "utf-8 round trip");
+
+    let bad = "%ZZ";
+    let msg = expect_err_text(http::url_decode(&bad), "invalid percent");
+    assert(msg.contains("invalid argument"), "invalid argument prefix");
+
+    let truncated = "%4";
+    let msg2 = expect_err_text(http::url_decode(&truncated), "truncated percent");
+    assert(msg2.contains("invalid argument"), "truncated percent error");
+}
+
+test "url parse and build" {
+    let url = "http://example.com:8080/a/b?x=1&y=2#frag";
+    assert(http::url_parse_scheme(&url) == "http", "scheme");
+    assert(http::url_parse_host(&url) == "example.com", "host");
+    assert(http::url_parse_port(&url) == 8080, "port");
+    assert(http::url_parse_path(&url) == "/a/b", "path");
+    assert(http::url_parse_query(&url) == "x=1&y=2", "query");
+    assert(http::url_parse_fragment(&url) == "frag", "fragment");
+
+    let with_user = "https://user:pass@example.com/path";
+    assert(http::url_parse_host(&with_user) == "example.com", "userinfo stripped");
+    assert(http::url_parse_port(&with_user) == 0, "no explicit port");
+
+    let ipv6 = "http://[::1]:8080/";
+    assert(http::url_parse_host(&ipv6) == "::1", "ipv6 host");
+    assert(http::url_parse_port(&ipv6) == 8080, "ipv6 port");
+
+    let root_only = "http://example.com";
+    assert(http::url_parse_path(&root_only) == "/", "default path");
+
+    let http_scheme = "http";
+    let https_scheme = "https";
+    let ftp_scheme = "ftp";
+    assert(http::default_port(&http_scheme) == 80, "http default port");
+    assert(http::default_port(&https_scheme) == 443, "https default port");
+    assert(http::default_port(&ftp_scheme) == 0, "other default port");
+
+    let scheme = "http";
+    let host = "example.com";
+    let path = "/a";
+    assert(http::url_build(&scheme, &host, 80, &path) == "http://example.com/a", "build default port");
+    assert(http::url_build(&scheme, &host, 8080, &path) == "http://example.com:8080/a", "build custom port");
+    let v6_host = "::1";
+    assert(http::url_build(&scheme, &v6_host, 0, &path) == "http://[::1]/a", "build ipv6");
+}
+
+test "query get" {
+    let query = "?a=1&b=hello%20world&c=x+y&flag";
+    let name_b = "b";
+    let name_c = "c";
+    let name_flag = "flag";
+    let name_missing = "zz";
+    assert(http::query_get(&query, &name_b) == "hello world", "percent decoded value");
+    assert(http::query_get(&query, &name_c) == "x y", "plus decoded as space");
+    assert(http::query_get(&query, &name_flag) == "", "flag value empty");
+    assert(http::query_get(&query, &name_missing) == "", "missing param empty");
+}
+
+test "status and method" {
+    assert(http::status_text(200) == "OK", "200 text");
+    assert(http::status_text(404) == "Not Found", "404 text");
+    assert(http::status_text(999) == "Unknown", "unknown status text");
+    assert(http::status_is_informational(100), "informational");
+    assert(http::status_is_success(204), "success");
+    assert(http::status_is_redirect(301), "redirect");
+    assert(http::status_is_client_error(404), "client error");
+    assert(http::status_is_server_error(503), "server error");
+    assert(!http::status_is_success(404), "404 not success");
+
+    let get = "GET";
+    let bad = "BAD METHOD";
+    let empty = "";
+    assert(http::method_is_valid(&get), "valid method");
+    assert(!http::method_is_valid(&bad), "invalid method with space");
+    assert(!http::method_is_valid(&empty), "empty method invalid");
+}
+
+test "header get set remove" {
+    let headers = "Content-Type: text/plain\r\nX-Test: abc\r\n";
+    let ct = "content-type";
+    let xt = "X-Test";
+    let missing = "X-Missing";
+    assert(http::header_get(&headers, &ct) == "text/plain", "case-insensitive get");
+    assert(http::header_has(&headers, &xt), "header exists");
+    assert(!http::header_has(&headers, &missing), "header missing");
+    assert(http::header_get(&headers, &missing) == "", "missing header empty");
+
+    let new_value = "application/json";
+    let updated = http::header_set(&headers, &ct, &new_value);
+    assert(http::header_get(&updated, &ct) == "application/json", "replaced value");
+    assert(updated.contains("X-Test: abc"), "other headers kept");
+
+    let added = http::header_set(&updated, &xt, &new_value);
+    assert(http::header_get(&added, &xt) == "application/json", "replaced existing");
+    assert(added.contains("x-t-e-s-t") == false, "no duplicate header names");
+
+    let removed = http::header_remove(&added, &xt);
+    assert(!http::header_has(&removed, &xt), "header removed");
+    assert(http::header_has(&removed, &ct), "other header kept");
+}
+
+test "build request" {
+    let url = "http://example.com/path?q=1";
+    let headers = "Accept: */*\r\n";
+    let req = ok_text(http::build_get(&url, &headers), "build_get");
+    assert(req.starts_with("GET /path?q=1 HTTP/1.1\r\n"), "request line");
+    assert(req.contains("Host: example.com\r\n"), "host header");
+    assert(req.contains("Accept: */*\r\n"), "custom header kept");
+    assert(req.contains("Connection: close\r\n"), "connection close added");
+    assert(req.ends_with("\r\n\r\n"), "empty body ends with blank line");
+
+    let body = "name=tess";
+    let post = ok_text(http::build_post(&url, &headers, &body), "build_post");
+    assert(post.starts_with("POST /path?q=1 HTTP/1.1\r\n"), "post line");
+    assert(post.contains("Content-Length: 9\r\n"), "content length");
+    assert(post.ends_with("\r\n\r\nname=tess"), "post body");
+
+    let method = "GET";
+    let host_header = "Host: custom.example\r\n";
+    let custom = ok_text(http::build_request(&method, &url, &host_header, &body), "custom host");
+    assert(custom.contains("Host: custom.example\r\n"), "user host preserved");
+    assert(!custom.contains("Host: example.com"), "host not duplicated");
+
+    let bad_method = "BAD METHOD";
+    let empty = "";
+    let msg = expect_err_text(http::build_request(&bad_method, &url, &empty, &empty), "bad method");
+    assert(msg.contains("invalid argument"), "bad method error");
+}
+
+test "build response" {
+    let empty = "";
+    let body = "hello";
+    let response = ok_text(http::build_response(200, &empty, &empty, &body), "build_response");
+    assert(response.starts_with("HTTP/1.1 200 OK\r\n"), "status line uses standard reason");
+    assert(response.contains("Content-Length: 5\r\n"), "content length");
+    assert(response.contains("Connection: close\r\n"), "connection close");
+    assert(response.ends_with("\r\n\r\nhello"), "response body");
+
+    let text_resp = ok_text(http::build_text_response(404, &body), "build_text_response");
+    assert(text_resp.starts_with("HTTP/1.1 404 Not Found\r\n"), "text response status");
+    assert(text_resp.contains("Content-Type: text/plain; charset=utf-8\r\n"), "text content type");
+
+    let msg = expect_err_text(http::build_response(99, &empty, &empty, &empty), "bad status");
+    assert(msg.contains("invalid argument"), "status range error");
+}
+
+test "parse request" {
+    let req = "POST /submit?x=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Type: text/plain\r\n\r\nhello";
+    assert(http::request_method(&req) == "POST", "method");
+    assert(http::request_target(&req) == "/submit?x=1", "target");
+    assert(http::request_version(&req) == "HTTP/1.1", "version");
+    assert(http::request_path(&req) == "/submit", "path");
+    assert(http::request_query(&req) == "x=1", "query");
+    let ct = "content-type";
+    assert(http::request_header(&req, &ct) == "text/plain", "request header");
+    assert(http::request_headers(&req).contains("Host: localhost"), "headers block");
+    assert(ok_text(http::request_body(&req), "request body") == "hello", "request body");
+
+    let chunked = "POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    assert(ok_text(http::request_body(&chunked), "chunked request body") == "hello", "chunked request body");
+}
+
+test "parse response" {
+    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A: 1\r\n\r\nhello";
+    assert(ok_int(http::response_status(&resp), "status") == 200, "status code");
+    assert(http::response_version(&resp) == "HTTP/1.1", "version");
+    assert(http::response_reason(&resp) == "OK", "reason");
+    let xa = "X-A";
+    assert(http::response_header(&resp, &xa) == "1", "response header");
+    assert(http::response_headers(&resp).contains("Content-Length: 5"), "headers block");
+    assert(ok_text(http::response_body(&resp), "response body") == "hello", "response body");
+
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
+    assert(ok_text(http::response_body(&chunked), "chunked response body") == "Wikipedia", "chunked decoded body");
+
+    let bad = "NOT HTTP AT ALL\r\n\r\n";
+    match (http::response_status(&bad)) {
+        case ok(_) => {
+            panic("expected status error");
+        }
+        case err(e) => {
+            assert(e.message.contains("protocol error"), "protocol error prefix");
+        }
+    }
+}
+
+test "chunked codec" {
+    let body = "hello";
+    let encoded = http::encode_chunked(&body);
+    assert(encoded == "5\r\nhello\r\n0\r\n\r\n", "encoded chunked");
+    assert(ok_text(http::decode_chunked(&encoded), "decode") == "hello", "round trip");
+
+    let empty = "";
+    assert(http::encode_chunked(&empty) == "0\r\n\r\n", "empty chunked");
+    let empty_chunk = "0\r\n\r\n";
+    assert(ok_text(http::decode_chunked(&empty_chunk), "empty decode") == "", "empty decode");
+
+    let multi = "4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\n\r\n";
+    assert(ok_text(http::decode_chunked(&multi), "multi chunk") == "Wikipedia", "multi chunk with extension");
+
+    let bad = "ZZ\r\nhello\r\n0\r\n\r\n";
+    let msg = expect_err_text(http::decode_chunked(&bad), "bad chunk size");
+    assert(msg.contains("protocol error"), "protocol error prefix");
+}
+
+test "base64 and basic auth" {
+    let hello = "hello";
+    let bytes = http::string_to_bytes(&hello);
+    let encoded = http::base64_encode(&bytes);
+    assert(encoded == "aGVsbG8=", "base64 encode");
+    let decoded = ok_bytes(http::base64_decode(&encoded), "base64 decode");
+    assert(http::bytes_to_string(&decoded) == "hello", "base64 round trip");
+
+    let bad = "***";
+    let msg = expect_err_bytes(http::base64_decode(&bad), "invalid base64");
+    assert(msg.contains("invalid argument"), "invalid base64 error");
+
+    let user = "user";
+    let pass = "pass";
+    assert(http::basic_auth_header(&user, &pass) == "Basic dXNlcjpwYXNz", "basic auth header");
+}

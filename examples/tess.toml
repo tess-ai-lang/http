@@ -1,0 +1,9 @@
+[package]
+name = "tess_http_examples"
+version = "0.1.0"
+
+[build]
+plugin-mode = "static"
+
+[plugins.tess_http]
+tlb = "tess.http.0.1.0.tlb"

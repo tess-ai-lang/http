@@ -1,0 +1,199 @@
+// Tess.Http 服务端辅助模块（基于 Tess.Net 流与监听器 API）
+//
+// 依赖：net/tess.net.tess（构建期由 deploy/build.ps1 从 tess.net .tlb 解包到同目录 net/ 下）。
+// 提供 HTTP/1.1 服务端常见操作：监听、接受连接、读取请求（头 + Content-Length/chunked 请求体）、
+// 写响应与关闭，所有接口均返回 Result 或 Unit，便于宿主编写最小 HTTP 服务。
+
+import "http.tess" as http;
+import "net/tess.net.tess" as net;
+
+// ---- 内部：字节检索与请求边界 ----
+
+fn find_bytes(haystack: [UInt8], needle: [UInt8], from: Int) -> Int {
+    let nlen = needle.len();
+    if (nlen == 0) {
+        return from;
+    }
+    var i = from;
+    while (i + nlen <= haystack.len()) {
+        var matched = true;
+        var j = 0;
+        while (j < nlen) {
+            if (haystack[i + j] != needle[j]) {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if (matched) {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn header_end_of(buf: [UInt8]) -> Int {
+    let crlf: [UInt8] = [13u8, 10u8, 13u8, 10u8];
+    let idx = find_bytes(buf, crlf, 0);
+    if (idx >= 0) {
+        return idx + 4;
+    }
+    let lflf: [UInt8] = [10u8, 10u8];
+    let idx2 = find_bytes(buf, lflf, 0);
+    if (idx2 >= 0) {
+        return idx2 + 2;
+    }
+    return -1;
+}
+
+fn content_length_of_headers(header_text: String) -> Int {
+    let name = "Content-Length".to_string();
+    let value = http::header_get(&header_text, &name);
+    if (value.len() == 0) {
+        return -1;
+    }
+    match (value.parse_int()) {
+        case some(v) => {
+            if (v < 0) {
+                return -1;
+            }
+            return v;
+        }
+        case none => {
+            return -1;
+        }
+    }
+}
+
+fn headers_are_chunked(header_text: String) -> Bool {
+    let name = "Transfer-Encoding".to_string();
+    let value = http::header_get(&header_text, &name).to_lower();
+    return value.contains("chunked");
+}
+
+fn chunked_complete(body_bytes: [UInt8]) -> Bool {
+    let text = http::bytes_to_string(&body_bytes);
+    match (http::decode_chunked(&text)) {
+        case ok(_) => {
+            return true;
+        }
+        case err(_) => {
+            return false;
+        }
+    }
+}
+
+// ---- 导出：监听与接受 ----
+
+/// 监听 TCP 端口，返回监听器句柄。
+pub fn impl_listen(host: &String, port: Int) -> Result<Int, Error> {
+    return net::tcp_listen(host, port);
+}
+
+/// 监听器实际绑定地址（`ip:port`）。
+pub fn impl_local_addr(listener: Int) -> Result<String, Error> {
+    return net::listener_local_addr(listener);
+}
+
+/// 带超时接受一个连接，返回流句柄。
+pub fn impl_accept(listener: Int, timeout_ms: Int) -> Result<Int, Error> {
+    return net::listener_accept_timeout(listener, timeout_ms);
+}
+
+// ---- 导出：读取请求 ----
+
+/// 读取一条完整 HTTP 请求（头 + 请求体），返回原始字节。
+pub fn impl_read_request_bytes(stream: Int, timeout_ms: Int) -> Result<[UInt8], Error> {
+    var buf: [UInt8] = [];
+    var header_end = -1;
+    var content_length = -1;
+    var chunked = false;
+    while (true) {
+        let read_result = net::stream_read_timeout(stream, 8192, timeout_ms);
+        match (read_result) {
+            case ok(payload_handle) => {
+                let data = net::payload_bytes(payload_handle);
+                net::payload_release(payload_handle);
+                if (data.len() == 0) {
+                    if (buf.len() > 0) {
+                        return ok(buf);
+                    }
+                    return err(Error::new("closed: connection closed before request received"));
+                }
+                for (b in data) {
+                    buf.push(b);
+                }
+                if (header_end < 0) {
+                    header_end = header_end_of(buf);
+                    if (header_end > 0) {
+                        let head_bytes = buf.slice(0, header_end);
+                        let head_text = http::bytes_to_string(&head_bytes);
+                        content_length = content_length_of_headers(head_text);
+                        chunked = headers_are_chunked(head_text);
+                    }
+                }
+                if (header_end > 0) {
+                    if (chunked) {
+                        let body_bytes = buf.slice(header_end, buf.len());
+                        if (chunked_complete(body_bytes)) {
+                            return ok(buf);
+                        }
+                    } else if (content_length > 0) {
+                        if (buf.len() >= header_end + content_length) {
+                            return ok(buf);
+                        }
+                    } else {
+                        return ok(buf);
+                    }
+                }
+            }
+            case err(e) => {
+                if (buf.len() > 0) {
+                    return ok(buf);
+                }
+                return err(e);
+            }
+        }
+    }
+    return ok(buf);
+}
+
+/// 读取一条完整 HTTP 请求并解码为字符串。
+pub fn impl_read_request(stream: Int, timeout_ms: Int) -> Result<String, Error> {
+    let bytes = impl_read_request_bytes(stream, timeout_ms)?;
+    return ok(http::bytes_to_string(&bytes));
+}
+
+// ---- 导出：写响应与关闭 ----
+
+/// 发送完整响应报文文本。
+pub fn impl_write_response(stream: Int, response: &String, timeout_ms: Int) -> Result<Unit, Error> {
+    let bytes = http::string_to_bytes(response);
+    return net::stream_write_all_timeout(stream, &bytes, timeout_ms);
+}
+
+/// 构建并发送响应（status + headers + body）。
+pub fn impl_respond(stream: Int, status: Int, headers: &String, body: &String, timeout_ms: Int) -> Result<Unit, Error> {
+    let reason = "";
+    let response = http::build_response(status, &reason, headers, body)?;
+    return impl_write_response(stream, &response, timeout_ms);
+}
+
+/// 构建并发送 `text/plain; charset=utf-8` 响应。
+pub fn impl_respond_text(stream: Int, status: Int, body: &String, timeout_ms: Int) -> Result<Unit, Error> {
+    let response = http::build_text_response(status, body)?;
+    return impl_write_response(stream, &response, timeout_ms);
+}
+
+/// 关闭连接流（幂等）。
+pub fn impl_close_stream(stream: Int) -> Unit {
+    net::stream_close(stream);
+    return;
+}
+
+/// 关闭监听器（幂等）。
+pub fn impl_close_listener(listener: Int) -> Unit {
+    net::listener_close(listener);
+    return;
+}
