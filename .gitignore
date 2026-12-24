@@ -1,0 +1,13 @@
+.mcp.json
+.claude\settings.*.json
+.vs/
+compiler/target/
+compiler-tess/build/
+demo/**/*.exe
+output/
+dist/
+runtime/prebuilt/
+deploy/debain/packages
+deploy/win64/packages
+*.exe
+examples/*.tlb
