@@ -47,7 +47,7 @@ $TlbName = $Matches[1]
 $Tlb = Join-Path $ExamplesRoot $TlbName
 Show-Step "Test-Path `"$Tlb`""
 if (-not (Test-Path $Tlb)) {
-    throw "plugin tlb not found: $Tlb (run 'deploy/build.ps1 -OutputDir examples' first)"
+    throw "plugin tlb not found: $Tlb (run 'build.ps1 -OutputDir examples' from the repo root first)"
 }
 
 $Source = Join-Path $ExamplesRoot "src/main.tess"

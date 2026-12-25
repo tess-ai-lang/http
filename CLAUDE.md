@@ -17,7 +17,7 @@ Toolchain: `tessc 0.6.10` on PATH; reference sibling repo `../net` (Tess.Net) fo
 
 ## Important constraints
 
-- **Nested plugin imports are unsupported**: inside a plugin source, `import plugin::tess_net` fails with `E9005 unknown plugin` (tessc 0.6.10). `deploy/build.ps1` therefore unpacks `src/*.tess` from the `tess.net` `.tlb` into a staging `src/http/net/` and the net-backed modules import `"net/tess.net.tess" as net;` as a regular module. The produced `tess.http.<version>.tlb` is self-contained.
+- **Nested plugin imports are unsupported**: inside a plugin source, `import plugin::tess_net` fails with `E9005 unknown plugin` (tessc 0.6.10). `build.ps1` therefore unpacks `src/*.tess` from the `tess.net` `.tlb` into a staging `src/http/net/` and the net-backed modules import `"net/tess.net.tess" as net;` as a regular module. The produced `tess.http.<version>.tlb` is self-contained.
 - **FFI-safe export types only**: `&String`, `&[UInt8]`, `String`, `[UInt8]`, `Int`, `Bool`, `Unit`, `Result<String|Int|Unit, Error>`. `Result<[UInt8], Error>` is rejected (`E9002`), and structs/enums are not exported types.
 - **Function parameters must not share the function's name** (e.g. `fn request(request: &String)` breaks plugin/static builds with `undefined function`); use distinct names like `request_text`.
 - **No borrowing of temporaries or local ref bindings**: `&T` is only valid as a function argument on a local variable/field (`&"literal"` fails MIR lowering). Bind literals to locals first. `tessc` uses `format(...)`, not Rust-style `format!(...)`.
@@ -32,8 +32,8 @@ Toolchain: `tessc 0.6.10` on PATH; reference sibling repo `../net` (Tess.Net) fo
 tessc test tests/http_protocol_test.tess
 
 # Build self-contained plugin .tlb (unpacks ../net/dist/tess.net.0.1.0.tlb into temp staging)
-powershell -File deploy/build.ps1
-powershell -File deploy/build.ps1 -OutputDir examples      # also place tlb in examples/
+powershell -File build.ps1
+powershell -File build.ps1 -OutputDir examples      # also place tlb in examples/
 
 # Plugin export smoke test (run from repo root; requires dist/tess.http.0.1.0.tlb)
 tessc run tests/http_plugin_smoke.tess
@@ -49,7 +49,7 @@ tessc check src/http/http.tess
 tessc fmt --check src/http tests examples/src
 ```
 
-`deploy/build.ps1` parameters: `-SourceDir src/http`, `-OutputDir dist`, `-Platform win|posix`, `-NetTlb ../net/dist/tess.net.0.1.0.tlb`. POSIX builds need a posix-target `tess.net` `.tlb` (build with `../net/deploy/build.ps1 -Platform posix`) and swap the packaged `package_platform` literal to `posix-x64` in staging.
+`build.ps1` (repo root) parameters: `-SourceDir src/http`, `-OutputDir dist`, `-Platform win|posix`, `-NetTlb ../net/dist/tess.net.0.1.0.tlb`. POSIX builds need a posix-target `tess.net` `.tlb` (build with `../net/deploy/build.ps1 -Platform posix`) and swap the packaged `package_platform` literal to `posix-x64` in staging.
 
 ## Layout and conventions
 

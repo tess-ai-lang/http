@@ -14,7 +14,7 @@
 
 ## 与 Tess.Net 的关系
 
-`tessc` 当前不支持在一个插件的源码内 `import plugin::tess_net`（报 `E9005 unknown plugin`）。因此 `deploy/build.ps1` 在构建时：
+`tessc` 当前不支持在一个插件的源码内 `import plugin::tess_net`（报 `E9005 unknown plugin`）。因此 `build.ps1` 在构建时：
 
 1. 读取 `tess.net` `.tlb`（默认 `../net/dist/tess.net.0.1.0.tlb`）；
 2. 解包归档内 `src/*.tess`（`tess.net.tess`、`common.tess`、`win.tess`）到暂存目录 `src/http/net/`；
@@ -28,13 +28,12 @@ net 的 win / posix `.tlb` 归档内统一含 `src/win.tess` 入口，HTTP 源�
 ```text
 VERSION                       版本号（以 tess.toml 与 src/http/tess.http.tess 为准）
 tess.toml                     仓库根 L2 插件清单（[package]/[lib]/[lib.exports]/[build]/[plugins.tess_http]）
+build.ps1                     打包脚本：解包 net .tlb → 暂存 → tessc build 产出 dist/tess.http.<version>.tlb（逐步打印原始命令）
 src/http/
   tess.http.tess              插件根模块与扁平导出层（[lib] root 与 .tlb 入口，含版本/平台字面量）
   http.tess                   纯协议层（URL/状态码/头部/请求响应构建解析/chunked/base64，无网络依赖）
   client.tess                 客户端（连接/发送/读取/单次请求/便捷函数）
   server.tess                 服务端辅助（监听/接受/读请求/写响应/关闭）
-deploy/
-  build.ps1                   打包脚本：解包 net .tlb → 暂存 → tessc build 产出 dist/tess.http.<version>.tlb
 dist/
   tess.http.0.1.0.tlb         插件专用库（不纳入 Git）
 tests/
@@ -45,7 +44,7 @@ examples/
   build.ps1                   示例构建脚本
   src/main.tess               单入口示例宿主（url-encode / url-decode / parse-url / status / get / serve / demo）
   README.md                   示例运行说明
-  tess.http.0.1.0.tlb         插件专用库副本（deploy/build.ps1 -OutputDir examples 产出，不纳入 Git）
+  tess.http.0.1.0.tlb         插件专用库副本（build.ps1 -OutputDir examples 产出，不纳入 Git）
 ```
 
 ## 构建 `.tlb`
@@ -53,7 +52,7 @@ examples/
 Windows 宿主（win-x64）：
 
 ```powershell
-powershell -File deploy/build.ps1
+powershell -File build.ps1
 ```
 
 参数：
@@ -69,7 +68,7 @@ POSIX 目标需先构建 posix 版 net `.tlb`，再指定给 HTTP 插件构建�
 
 ```powershell
 pwsh -File ../net/deploy/build.ps1 -Platform posix -OutputDir dist
-pwsh -File deploy/build.ps1 -Platform posix -NetTlb ../net/dist/tess.net.0.1.0.tlb
+pwsh -File build.ps1 -Platform posix -NetTlb ../net/dist/tess.net.0.1.0.tlb
 ```
 
 产物：`dist/tess.http.<version>.tlb`，归档内 `tlb.json` 的 `alias = "tess_http"`、`target` 与所选平台一致。
@@ -118,7 +117,7 @@ tessc test tests/http_protocol_test.tess
 tessc run tests/http_plugin_smoke.tess
 
 # 构建并运行示例
-powershell -File deploy/build.ps1 -OutputDir examples
+powershell -File build.ps1 -OutputDir examples
 powershell -File examples/build.ps1
 examples\dist\tess_http_examples.exe demo
 ```

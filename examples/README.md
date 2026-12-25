@@ -31,10 +31,10 @@ examples/
 
 ```powershell
 # Windows 宿主（win-x64 后端，默认读取 ../net/dist/tess.net.0.1.0.tlb）
-powershell -File deploy/build.ps1 -OutputDir examples
+powershell -File build.ps1 -OutputDir examples
 
 # POSIX 宿主（需先构建 posix 版 net tlb 并通过 -NetTlb 传入）
-pwsh -File deploy/build.ps1 -Platform posix -NetTlb ../net/dist/tess.net.0.1.0.tlb -OutputDir examples
+pwsh -File build.ps1 -Platform posix -NetTlb ../net/dist/tess.net.0.1.0.tlb -OutputDir examples
 ```
 
 > 也可以直接把仓库根目录 `dist/tess.http.0.1.0.tlb` 复制到 `examples/`（须与宿主平台一致）。
