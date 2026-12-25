@@ -1,6 +1,6 @@
 // Tess.Http 客户端模块（基于 Tess.Net 流 API）
 //
-// 依赖：net/tess.net.tess（构建期由 deploy/build.ps1 从 tess.net .tlb 解包到同目录 net/ 下）。
+// 依赖：plugin::tess_net（libs/tess.net.0.1.0.tlb，export = "static"）。
 // 提供 HTTP/1.1 明文客户端：
 // - 低层：impl_connect / impl_send_request / impl_read_response / impl_close；
 // - 单次请求：impl_request / impl_request_bytes / impl_request_url；
@@ -8,7 +8,7 @@
 // 不支持 TLS：https 与其它非 http 协议返回 unsupported scheme 错误。
 
 import "http.tess" as http;
-import "net/tess.net.tess" as net;
+import plugin::tess_net;
 
 // ---- 内部：字节检索与响应边界 ----
 
@@ -94,13 +94,13 @@ pub fn impl_connect(host: &String, port: Int, timeout_ms: Int) -> Result<Int, Er
     if (port <= 0 || port > 65535) {
         return err(Error::new("invalid argument: port must be 1..65535"));
     }
-    return net::tcp_connect_timeout(host, port, timeout_ms);
+    return tess_net::tcp_connect_timeout(host, port, timeout_ms);
 }
 
 /// 发送完整请求报文（UTF-8），返回发送字节数。
 pub fn impl_send_request(stream: Int, request_text: &String, timeout_ms: Int) -> Result<Int, Error> {
     let bytes = http::string_to_bytes(request_text);
-    let wr = net::stream_write_all_timeout(stream, &bytes, timeout_ms);
+    let wr = tess_net::stream_write_all_timeout(stream, &bytes, timeout_ms);
     match (wr) {
         case ok(_) => {
             return ok(bytes.len());
@@ -118,11 +118,11 @@ pub fn impl_read_response_bytes(stream: Int, timeout_ms: Int) -> Result<[UInt8],
     var content_length = -1;
     var chunked = false;
     while (true) {
-        let read_result = net::stream_read_timeout(stream, 8192, timeout_ms);
+        let read_result = tess_net::stream_read_timeout(stream, 8192, timeout_ms);
         match (read_result) {
             case ok(payload_handle) => {
-                let data = net::payload_bytes(payload_handle);
-                net::payload_release(payload_handle);
+                let data = tess_net::payload_bytes(payload_handle)?;
+                tess_net::payload_release(payload_handle)?;
                 if (data.len() == 0) {
                     return ok(buf);
                 }
@@ -170,7 +170,10 @@ pub fn impl_read_response(stream: Int, timeout_ms: Int) -> Result<String, Error>
 
 /// 关闭客户端流（幂等）。
 pub fn impl_close(stream: Int) -> Unit {
-    net::stream_close(stream);
+    match (tess_net::stream_close(stream)) {
+        case ok(_) => {}
+        case err(_) => {}
+    }
     return;
 }
 
@@ -179,7 +182,7 @@ pub fn impl_close(stream: Int) -> Unit {
 /// 建立连接→发送请求→读取响应→关闭连接，返回响应原始字节。
 pub fn impl_request_bytes(host: &String, port: Int, request_data: &[UInt8], timeout_ms: Int) -> Result<[UInt8], Error> {
     let stream = impl_connect(host, port, timeout_ms)?;
-    let wr = net::stream_write_all_timeout(stream, request_data, timeout_ms);
+    let wr = tess_net::stream_write_all_timeout(stream, request_data, timeout_ms);
     match (wr) {
         case ok(_) => {}
         case err(e) => {

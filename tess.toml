@@ -98,3 +98,7 @@ plugin-mode = "static"
 
 [plugins.tess_http]
 tlb = "dist/tess.http.0.1.0.tlb"
+
+[plugins.tess_net]
+tlb = "libs/tess.net.0.1.0.tlb"
+export = "static"
