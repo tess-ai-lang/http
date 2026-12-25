@@ -30,7 +30,7 @@ examples/
 在仓库根目录执行打包脚本，将产物直接输出到 `examples/`：
 
 ```powershell
-# Windows 宿主（win-x64 后端，默认读取 ../net/dist/tess.net.0.1.0.tlb）
+# Windows 宿主（win-x64 后端，默认读取 libs/tess.net.0.1.0.tlb）
 powershell -File build.ps1 -OutputDir examples
 
 # POSIX 宿主（需先构建 posix 版 net tlb 并通过 -NetTlb 传入）
@@ -50,6 +50,13 @@ powershell -File examples/build.ps1 -OutputDir dist
 ```
 
 失败即报错：`tessc` 缺失、清单/源码/`.tlb` 缺失、构建非零退出或未产出可执行文件均直接退出。
+
+> 工具链说明（tessc 0.6.14）：自举端「宿主消费带依赖的插件」依赖物化尚未实现。`tess.toml` 仅声明 `tess_http` 时，静态构建会在插件源码的 `import plugin::tess_net` 处报 `E9005 unknown plugin tess_net`。可临时改用动态模式构建并运行：
+> ```powershell
+> cd examples
+> tessc build --plugin-mode=dynamic -o dist/tess_http_examples.exe src/main.tess
+> ./dist/tess_http_examples.exe demo
+> ```
 
 ## 运行示例
 

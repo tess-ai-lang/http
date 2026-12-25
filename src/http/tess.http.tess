@@ -3,8 +3,9 @@
 // 本文件与同目录的 http.tess（纯协议层）、client.tess（客户端）、server.tess（服务端辅助）
 // 共同构成 L2 插件源码：作为 [lib] root 与独立 .tlb 插件库的构建入口；
 // 版本（package_version）与平台（package_platform）字面量在本文件内直接维护。
-// 网络底座：client.tess / server.tess 通过 import "net/tess.net.tess" 调用 Tess.Net 导出；
-// 构建时由 build.ps1 从 tess.net .tlb 解包 net 源码到同目录 net/ 后编译（产物自包含）。
+// 网络底座：client.tess / server.tess 通过 import plugin::tess_net 依赖 Tess.Net 插件，
+// 根 tess.toml 以 [plugins.tess_net]（export = "static"）声明，构建时由 tessc 将 net 源码
+// 合并进 .tlb 的 src/deps/tess_net/（产物自包含）。
 // 平台：net 的 win / posix .tlb 内统一含 src/win.tess 入口，HTTP 源码无需平台分支；
 // POSIX 构建时由 build.ps1 同步 package_platform 字面量为 posix-x64。
 // 约定：

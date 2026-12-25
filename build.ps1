@@ -1,13 +1,16 @@
-# Tess.Http L2 plugin .tlb build script (tessc 0.6.7+)
+# Tess.Http L2 plugin .tlb build script (tessc 0.6.14+)
 #
 # Usage (Windows PowerShell 5.1 / PowerShell 7+; other platforms may use pwsh):
-#   powershell -File build.ps1 [-SourceDir src/http] [-OutputDir dist] [-Platform win|posix] [-NetTlb ../net/dist/tess.net.0.1.0.tlb]
+#   powershell -File build.ps1 [-SourceDir src/http] [-OutputDir dist] [-Platform win|posix] [-NetTlb libs/tess.net.0.1.0.tlb]
 #
 # Builds <OutputDir>/tess.http.<version>.tlb from <SourceDir>/tess.http.tess.
-# Because tessc does not support importing one plugin (`import plugin::...`) inside
-# another plugin's source, the net source files packed inside the referenced
-# tess.net .tlb are unpacked into a staging directory as `src/http/net/*.tess`
-# and imported as a regular module (`import "net/tess.net.tess" as net;`).
+# The HTTP sources depend on the Tess.Net plugin via `import plugin::tess_net;`
+# declared as `[plugins.tess_net]` (`export = "static"`) in tess.toml; tessc
+# merges the net sources into the produced .tlb under `src/deps/tess_net/`.
+# To keep the repository manifest untouched and support -SourceDir/-NetTlb and
+# POSIX platform-literal overrides, a temp staging directory receives the HTTP
+# sources, a copy of the net .tlb under `libs/`, and a staged manifest holding
+# only `[plugins.tess_net]`.
 # The resulting HTTP .tlb is self-contained: hosts only declare `[plugins.tess_http]`.
 # Prints the command text of each step before executing it.
 # Any failure aborts the build.
@@ -17,7 +20,7 @@ param(
     [string]$OutputDir = "dist",
     [ValidateSet("win", "posix")]
     [string]$Platform = $(if ($env:OS -eq "Windows_NT") { "win" } else { "posix" }),
-    [string]$NetTlb = "../net/dist/tess.net.0.1.0.tlb"
+    [string]$NetTlb = "libs/tess.net.0.1.0.tlb"
 )
 
 function Show-Step([string]$Command) {
@@ -43,7 +46,7 @@ if ($null -eq (Get-Command tessc -ErrorAction SilentlyContinue)) {
 }
 Show-Step "Test-Path `"$NetTlb`""
 if (-not (Test-Path $NetTlb)) {
-    throw "net tlb not found: $NetTlb (build ../net first: ../net/deploy/build.ps1 -Platform $Platform -OutputDir dist; the tlb must be placed where this script can read it)"
+    throw "net tlb not found: $NetTlb (expected libs/tess.net.0.1.0.tlb; for POSIX pass a posix-target tess.net .tlb via -NetTlb)"
 }
 
 $Manifest = Join-Path $RepoRoot "tess.toml"
@@ -88,7 +91,7 @@ try {
     }
     $Target = [string]$Meta.target
     if ($Platform -eq "win" -and $Target -notmatch "windows") {
-        throw "net tlb target '$Target' does not match platform 'win' (rebuild ../net with -Platform win)"
+        throw "net tlb target '$Target' does not match platform 'win' (pass a windows tess.net .tlb via -NetTlb)"
     }
     if ($Platform -eq "posix" -and $Target -notmatch "linux") {
         throw "net tlb target '$Target' does not match platform 'posix' (build ../net with -Platform posix and pass its tlb via -NetTlb)"
@@ -99,34 +102,22 @@ try {
 
 $Stage = Join-Path ([System.IO.Path]::GetTempPath()) ("tess-http-plugin-" + [System.Guid]::NewGuid().ToString("N"))
 $StageSrc = Join-Path $Stage "src/http"
-$NetStage = Join-Path $StageSrc "net"
-Show-Step "New-Item -ItemType Directory -Path `"$NetStage`" -Force"
-New-Item -ItemType Directory -Path $NetStage -Force | Out-Null
+$StageLibs = Join-Path $Stage "libs"
+Show-Step "New-Item -ItemType Directory -Path `"$StageSrc`" -Force"
+New-Item -ItemType Directory -Path $StageSrc -Force | Out-Null
+Show-Step "New-Item -ItemType Directory -Path `"$StageLibs`" -Force"
+New-Item -ItemType Directory -Path $StageLibs -Force | Out-Null
 
 try {
     # 1. Copy HTTP plugin sources (top-level *.tess only).
     Show-Step "Copy-Item `"$SourceDir/*.tess`" `"$StageSrc`""
     Copy-Item (Join-Path $SourceDir "*.tess") $StageSrc
 
-    # 2. Unpack net sources from the .tlb into staging src/http/net/.
-    Show-Step "[System.IO.Compression.ZipFile]::OpenRead(`"$NetTlb`") # extract src/*.tess -> `"$NetStage`""
-    $NetCount = 0
-    $Zip = [System.IO.Compression.ZipFile]::OpenRead($NetTlb)
-    try {
-        foreach ($Entry in $Zip.Entries) {
-            if ($Entry.FullName.StartsWith("src/") -and $Entry.FullName.EndsWith(".tess")) {
-                $DestName = [System.IO.Path]::GetFileName($Entry.FullName)
-                $DestPath = Join-Path $NetStage $DestName
-                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($Entry, $DestPath, $true)
-                $NetCount += 1
-            }
-        }
-    } finally {
-        $Zip.Dispose()
-    }
-    if ($NetCount -eq 0) {
-        throw "no net sources (src/*.tess) found inside $NetTlb"
-    }
+    # 2. Stage the net plugin .tlb under staging libs/ (manifest path has no `..`).
+    $NetTlbName = [System.IO.Path]::GetFileName($NetTlb)
+    $StageNetTlb = Join-Path $StageLibs $NetTlbName
+    Show-Step "Copy-Item `"$NetTlb`" `"$StageNetTlb`""
+    Copy-Item $NetTlb $StageNetTlb
 
     # 3. POSIX build: swap the package_platform literal in the staged root module.
     if ($Platform -eq "posix") {
@@ -137,14 +128,16 @@ try {
         [System.IO.File]::WriteAllText($StagedRoot, $StagedText, $Utf8NoBom)
     }
 
-    # 4. Staged manifest: keep [package]/[lib]/[lib.exports]/[build]; drop [plugins.*].
+    # 4. Staged manifest: keep [package]/[lib]/[lib.exports]/[build]; replace
+    #    [plugins.*] with a single static net dependency on the staged tlb.
     $StagedManifest = $ManifestText
     $PluginsIdx = $StagedManifest.IndexOf("[plugins.")
     if ($PluginsIdx -ge 0) {
-        $StagedManifest = $StagedManifest.Substring(0, $PluginsIdx).TrimEnd() + "`n"
+        $StagedManifest = $StagedManifest.Substring(0, $PluginsIdx).TrimEnd()
     }
+    $StagedManifest = $StagedManifest + "`n`n[plugins.tess_net]`ntlb = `"libs/$NetTlbName`"`nexport = `"static`"`n"
     $StagedManifestPath = Join-Path $Stage "tess.toml"
-    Show-Step "[System.IO.File]::WriteAllText(`"$StagedManifestPath`", <manifest without [plugins.*]>, UTF8NoBOM)"
+    Show-Step "[System.IO.File]::WriteAllText(`"$StagedManifestPath`", <manifest with [plugins.tess_net] tlb=`"libs/$NetTlbName`">, UTF8NoBOM)"
     [System.IO.File]::WriteAllText($StagedManifestPath, $StagedManifest, $Utf8NoBom)
 
     # 5. Build the standalone .tlb from staging.
@@ -174,6 +167,6 @@ try {
 Write-Host "Tess.Http L2 plugin .tlb built"
 Write-Host "  platform : $Platform"
 Write-Host "  version  : $Version"
-Write-Host "  net tlb  : $NetTlb ($NetCount source files unpacked)"
+Write-Host "  net tlb  : $NetTlb (staged as libs/$NetTlbName)"
 Write-Host "  tlb      : $Tlb"
 Write-Host "  size     : $((Get-Item $Tlb).Length) bytes"

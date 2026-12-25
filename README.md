@@ -14,11 +14,11 @@
 
 ## 与 Tess.Net 的关系
 
-`tessc` 当前不支持在一个插件的源码内 `import plugin::tess_net`（报 `E9005 unknown plugin`）。因此 `build.ps1` 在构建时：
+`client.tess` / `server.tess` 通过 `import plugin::tess_net;` 依赖 Tess.Net 插件，根 `tess.toml` 以 `[plugins.tess_net]`（`export = "static"`）声明依赖，`build.ps1` 在构建时：
 
-1. 读取 `tess.net` `.tlb`（默认 `../net/dist/tess.net.0.1.0.tlb`）；
-2. 解包归档内 `src/*.tess`（`tess.net.tess`、`common.tess`、`win.tess`）到暂存目录 `src/http/net/`；
-3. 以常规模块 `import "net/tess.net.tess" as net;` 编译进 HTTP 插件；
+1. 读取 `tess.net` `.tlb`（默认 `libs/tess.net.0.1.0.tlb`）；
+2. 将其复制到临时暂存目录 `libs/`，并写入仅含 `[plugins.tess_net]` 的暂存清单；
+3. 执行 `tessc build --plugin-mode=dynamic`，由 tessc 将 net 源码以 `export = "static"` 合并进 HTTP 插件（归档内 `src/deps/tess_net/`）；
 4. 产出**自包含**的 `tess.http.<version>.tlb`——宿主只需声明 `tess_http`，无需再声明 `tess_net`。
 
 net 的 win / posix `.tlb` 归档内统一含 `src/win.tess` 入口，HTTP 源码无需平台分支；构建脚本负责校验 net `.tlb` 的 target 与 `-Platform` 一致。
@@ -27,8 +27,9 @@ net 的 win / posix `.tlb` 归档内统一含 `src/win.tess` 入口，HTTP 源�
 
 ```text
 VERSION                       版本号（以 tess.toml 与 src/http/tess.http.tess 为准）
-tess.toml                     仓库根 L2 插件清单（[package]/[lib]/[lib.exports]/[build]/[plugins.tess_http]）
-build.ps1                     打包脚本：解包 net .tlb → 暂存 → tessc build 产出 dist/tess.http.<version>.tlb（逐步打印原始命令）
+tess.toml                     仓库根 L2 插件清单（[package]/[lib]/[lib.exports]/[build]/[plugins.tess_http]/[plugins.tess_net]）
+libs/tess.net.0.1.0.tlb       Tess.Net 插件库依赖（[plugins.tess_net] 静态合并来源）
+build.ps1                     打包脚本：暂存源码与 net .tlb → tessc build 产出 dist/tess.http.<version>.tlb（逐步打印原始命令）
 src/http/
   tess.http.tess              插件根模块与扁平导出层（[lib] root 与 .tlb 入口，含版本/平台字面量）
   http.tess                   纯协议层（URL/状态码/头部/请求响应构建解析/chunked/base64，无网络依赖）
@@ -62,16 +63,16 @@ powershell -File build.ps1
 | `-SourceDir` | `src/http` | HTTP 插件源码目录 |
 | `-OutputDir` | `dist` | 产物输出目录（相对仓库根） |
 | `-Platform` | 宿主平台 | `win`（win-x64）或 `posix`（posix-x64）；需提供对应目标的 net `.tlb` |
-| `-NetTlb` | `../net/dist/tess.net.0.1.0.tlb` | 作为底座展开的 `tess.net` `.tlb` 路径 |
+| `-NetTlb` | `libs/tess.net.0.1.0.tlb` | 作为 `[plugins.tess_net]` 静态依赖的 `tess.net` `.tlb` 路径 |
 
-POSIX 目标需先构建 posix 版 net `.tlb`，再指定给 HTTP 插件构建：
+POSIX 目标需先构建 posix 版 net `.tlb`，再通过 `-NetTlb` 指定给 HTTP 插件构建：
 
 ```powershell
 pwsh -File ../net/deploy/build.ps1 -Platform posix -OutputDir dist
 pwsh -File build.ps1 -Platform posix -NetTlb ../net/dist/tess.net.0.1.0.tlb
 ```
 
-产物：`dist/tess.http.<version>.tlb`，归档内 `tlb.json` 的 `alias = "tess_http"`、`target` 与所选平台一致。
+产物：`dist/tess.http.<version>.tlb`，归档内 `tlb.json` 的 `alias = "tess_http"`、`target` 与所选平台一致，`deps` 含静态合并的 `tess_net`。
 
 ## 宿主接入
 
@@ -123,6 +124,8 @@ examples\dist\tess_http_examples.exe demo
 ```
 
 示例子命令：`url-encode <text>`、`url-decode <text>`、`parse-url <url>`、`status <code>`、`get <url> [timeout_ms]`、`serve [port]`、`demo`。
+
+> 工具链说明（tessc 0.6.14）：自举端「宿主消费带依赖的插件」依赖物化尚未实现，宿主清单需同时声明 `[plugins.tess_net]` 才能静态编译含 `import plugin::tess_net` 的插件源码。仓库根 `tess.toml` 已声明，因此 `tessc run tests/http_plugin_smoke.tess` 正常；`examples/tess.toml` 仅声明 `tess_http`，`examples/build.ps1` 的静态构建会报 `E9005 unknown plugin tess_net`，可改用动态模式验证示例（见 `examples/README.md`）。
 
 ## 插件导出 API（`plugin::tess_http`）
 
@@ -218,5 +221,5 @@ examples\dist\tess_http_examples.exe demo
 
 ## 平台说明
 
-- Windows 后端已在 Windows 11 x64（tessc 0.6.10）完成构建、协议单测、插件冒烟与示例端到端验证。
+- Windows 后端已在 Windows 11 x64（tessc 0.6.14）完成构建、协议单测、插件冒烟与示例端到端验证。
 - POSIX 目标可复用同一份 HTTP 源码，仅需提供 posix 版 `tess.net` `.tlb`；当前仓库未在 Linux 宿主实机运行验证。
