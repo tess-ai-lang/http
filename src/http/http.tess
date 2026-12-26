@@ -40,23 +40,28 @@ fn is_token_char(b: Int) -> Bool {
     return b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96 || b == 124 || b == 126;
 }
 
-fn hex_digit_upper(d: Int) -> String {
+fn hex_upper_byte(d: Int) -> UInt8 {
     if (d < 10) {
-        return format("{}", (48 + d) as Char);
+        return (48 + d) as UInt8;
     }
-    return format("{}", (55 + d) as Char);
+    return (55 + d) as UInt8;
 }
 
-fn hex_digit_lower(d: Int) -> String {
+fn hex_lower_byte(d: Int) -> UInt8 {
     if (d < 10) {
-        return format("{}", (48 + d) as Char);
+        return (48 + d) as UInt8;
     }
-    return format("{}", (87 + d) as Char);
+    return (87 + d) as UInt8;
 }
 
-fn pct_hex(b: Int) -> String {
-    return "%" + hex_digit_upper((b >> 4) & 0xF) + hex_digit_upper(b & 0xF);
-}
+// ---- 内部：字符串构建约定 ----
+//
+// tessc 0.6.16 的局部 String 重赋值会回收旧值，但 `[String]` 数组元素不会被回收；
+// `[UInt8]` 数组 push 不泄漏。因此文本构建统一遵循：
+// - 长文本按固定大小 chunk 聚合后再拼到结果串（减少 `+` 的拷贝次数与旧运行时 0.6.15
+//   下的中间 String 泄漏，避免逐字符直接拼接整个结果串的 O(n²) 增长）；
+// - 字节导向的编码输出先累积到 [UInt8]，最后统一经 bytes_to_string 转回 String；
+// - 不使用 `[String]` 片段数组做中间缓冲。
 
 fn hex_value(b: Int) -> Int {
     if (b >= 48 && b <= 57) {
@@ -71,6 +76,145 @@ fn hex_value(b: Int) -> Int {
     return -1;
 }
 
+// ---- 内部：不分配字符串的范围扫描 ----
+//
+// `trim()` / `to_lower()` / `split()` 在运行时返回新 String/数组，局部变量若未被
+// 证明为 new 会在作用域结束时保留（tessc 0.6.16 实测）。解析与查找类逻辑改为基于
+// 字节下标扫描 + 仅在最终结果处 `string::byte_slice`。
+
+struct Span {
+    start: Int,
+    end: Int,
+    found: Bool,
+}
+
+fn is_ws_byte(b: Int) -> Bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn ascii_lower_byte(b: Int) -> Int {
+    if (b >= 65 && b <= 90) {
+        return b + 32;
+    }
+    return b;
+}
+
+fn span_trimmed(text: &String, start: Int, end: Int) -> Span {
+    let body = text.to_string();
+    var s = start;
+    var e = end;
+    while (s < e && is_ws_byte(string::byte_at(body, s))) {
+        s += 1;
+    }
+    while (e > s && is_ws_byte(string::byte_at(body, e - 1))) {
+        e -= 1;
+    }
+    return Span { start: s, end: e, found: true };
+}
+
+fn line_end_from(body: &String, from: Int) -> Int {
+    let text = body.to_string();
+    let n = text.len();
+    var i = from;
+    while (i < n && string::byte_at(text, i) != 10) {
+        i += 1;
+    }
+    return i;
+}
+
+fn range_equal_ci(a: &String, a_start: Int, a_end: Int, b: &String, b_start: Int, b_end: Int) -> Bool {
+    let left = a.to_string();
+    let right = b.to_string();
+    let len = a_end - a_start;
+    if (len != b_end - b_start) {
+        return false;
+    }
+    var i = 0;
+    while (i < len) {
+        if (ascii_lower_byte(string::byte_at(left, a_start + i)) != ascii_lower_byte(string::byte_at(right, b_start + i))) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn range_contains_ci(text: &String, start: Int, end: Int, needle: &String) -> Bool {
+    let body = text.to_string();
+    let pattern = needle.to_string();
+    let m = pattern.len();
+    if (m == 0) {
+        return true;
+    }
+    if (end - start < m) {
+        return false;
+    }
+    var i = start;
+    while (i + m <= end) {
+        var matched = true;
+        var j = 0;
+        while (j < m) {
+            if (ascii_lower_byte(string::byte_at(body, i + j)) != ascii_lower_byte(string::byte_at(pattern, j))) {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if (matched) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn find_byte_in_range(text: &String, from: Int, to: Int, target: Int) -> Int {
+    let body = text.to_string();
+    var i = from;
+    while (i < to) {
+        if (string::byte_at(body, i) == target) {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn find_colon_slashes(text: &String, from: Int, to: Int) -> Int {
+    let body = text.to_string();
+    if (to - from < 3) {
+        return -1;
+    }
+    var i = from;
+    while (i + 2 < to) {
+        if (string::byte_at(body, i) == 58 && string::byte_at(body, i + 1) == 47 && string::byte_at(body, i + 2) == 47) {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn space_token_span(text: &String, line: Span, index: Int) -> Span {
+    let body = text.to_string();
+    var token = 0;
+    var start = line.start;
+    var i = line.start;
+    while (i <= line.end) {
+        let at_end = i == line.end;
+        let is_sep = at_end || string::byte_at(body, i) == 32;
+        if (is_sep) {
+            if (token == index) {
+                return Span { start: start, end: i, found: true };
+            }
+            token += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    return Span { start: 0, end: 0, found: false };
+}
+
 pub fn string_to_bytes(text: &String) -> [UInt8] {
     let value = text.to_string();
     var out: [UInt8] = [];
@@ -83,8 +227,13 @@ pub fn string_to_bytes(text: &String) -> [UInt8] {
 }
 
 /// 将字节数组按 UTF-8 解码为字符串；非法字节序列替换为 U+FFFD。
+///
+/// 按 32 码点分块聚合后再拼入结果串，减少 `+` 的整串拷贝次数与中间 String 数量
+/// （旧运行时 0.6.15 下不会逐字符线性放大泄漏）。
 pub fn bytes_to_string(bytes: &[UInt8]) -> String {
     var out = "";
+    var chunk = "";
+    var chunk_len = 0;
     let n = bytes.len();
     var i = 0;
     while (i < n) {
@@ -130,8 +279,17 @@ pub fn bytes_to_string(bytes: &[UInt8]) -> String {
         if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
             cp = 0xFFFD;
         }
-        out = out + format("{}", cp as Char);
+        chunk = chunk + format("{}", cp as Char);
+        chunk_len += 1;
+        if (chunk_len == 32) {
+            out = out + chunk;
+            chunk = "";
+            chunk_len = 0;
+        }
         i += need;
+    }
+    if (chunk_len > 0) {
+        out = out + chunk;
     }
     return out;
 }
@@ -139,110 +297,183 @@ pub fn bytes_to_string(bytes: &[UInt8]) -> String {
 // ---- 内部：URL 解析结构 ----
 
 struct UrlParts {
-    scheme: String,
-    host: String,
+    scheme_start: Int,
+    scheme_end: Int,
+    host_start: Int,
+    host_end: Int,
     port: Int,
-    path: String,
-    query: String,
-    fragment: String,
+    path_start: Int,
+    path_end: Int,
+    query_start: Int,
+    query_end: Int,
+    fragment_start: Int,
+    fragment_end: Int,
+}
+
+fn parse_port_span(body: &String, start: Int, end: Int) -> Int {
+    let text = string::byte_slice(body.to_string(), start, end);
+    var port = 0;
+    match (text.parse_int()) {
+        case some(v) => {
+            port = v;
+        }
+        case none => {
+            port = 0;
+        }
+    }
+    return port;
 }
 
 fn parse_url_parts(url: &String) -> UrlParts {
-    let text = url.trim();
-    var scheme = "";
-    var rest = text;
-    let scheme_sep = string::byte_find(text, "://");
-    if (scheme_sep > 0) {
-        scheme = string::byte_slice(text, 0, scheme_sep).to_lower();
-        rest = string::byte_slice(text, scheme_sep + 3, text.len());
+    let body = url.to_string();
+    let trimmed = span_trimmed(&body, 0, body.len());
+    let t_start = trimmed.start;
+    let t_end = trimmed.end;
+
+    var scheme_start = t_start;
+    var scheme_end = t_start;
+    var rest_start = t_start;
+    let sep = find_colon_slashes(&body, t_start, t_end);
+    if (sep > t_start) {
+        scheme_start = t_start;
+        scheme_end = sep;
+        rest_start = sep + 3;
     }
 
-    var fragment = "";
-    var before_frag = rest;
-    let hash_idx = string::byte_find(rest, "#");
+    let hash_idx = find_byte_in_range(&body, rest_start, t_end, 35);
+    var before_frag_end = t_end;
+    var fragment_start = t_end;
+    var fragment_end = t_end;
     if (hash_idx >= 0) {
-        fragment = string::byte_slice(rest, hash_idx + 1, rest.len());
-        before_frag = string::byte_slice(rest, 0, hash_idx);
+        fragment_start = hash_idx + 1;
+        fragment_end = t_end;
+        before_frag_end = hash_idx;
     }
 
-    var query = "";
-    var before_query = before_frag;
-    let q_idx = string::byte_find(before_frag, "?");
+    let q_idx = find_byte_in_range(&body, rest_start, before_frag_end, 63);
+    var before_query_end = before_frag_end;
+    var query_start = before_frag_end;
+    var query_end = before_frag_end;
     if (q_idx >= 0) {
-        query = string::byte_slice(before_frag, q_idx + 1, before_frag.len());
-        before_query = string::byte_slice(before_frag, 0, q_idx);
+        query_start = q_idx + 1;
+        query_end = before_frag_end;
+        before_query_end = q_idx;
     }
 
-    var authority = "";
-    var path = "/";
-    let slash_idx = string::byte_find(before_query, "/");
+    let slash_idx = find_byte_in_range(&body, rest_start, before_query_end, 47);
+    var path_start = before_query_end;
+    var path_end = before_query_end;
+    var auth_start = rest_start;
+    var auth_end = before_query_end;
     if (slash_idx >= 0) {
-        authority = string::byte_slice(before_query, 0, slash_idx);
-        path = string::byte_slice(before_query, slash_idx, before_query.len());
-    } else {
-        authority = before_query;
-    }
-    if (path.len() == 0) {
-        path = "/";
+        auth_start = rest_start;
+        auth_end = slash_idx;
+        path_start = slash_idx;
+        path_end = before_query_end;
     }
 
-    let at_idx = string::byte_find(authority, "@");
+    let at_idx = find_byte_in_range(&body, auth_start, auth_end, 64);
     if (at_idx >= 0) {
-        authority = string::byte_slice(authority, at_idx + 1, authority.len());
+        auth_start = at_idx + 1;
     }
 
-    var host = authority;
+    var host_start = auth_start;
+    var host_end = auth_end;
     var port = 0;
-    if (authority.starts_with("[")) {
-        let close = string::byte_find(authority, "]");
-        if (close > 0) {
-            host = string::byte_slice(authority, 1, close);
-            if (close + 1 < authority.len()) {
-                let after = string::byte_slice(authority, close + 1, authority.len());
-                if (after.starts_with(":")) {
-                    let ptext = string::byte_slice(after, 1, after.len());
-                    match (ptext.parse_int()) {
-                        case some(v) => {
-                            port = v;
-                        }
-                        case none => {
-                            port = 0;
-                        }
-                    }
+    if (auth_start < auth_end && string::byte_at(body, auth_start) == 91) {
+        let close = find_byte_in_range(&body, auth_start, auth_end, 93);
+        if (close > auth_start) {
+            host_start = auth_start + 1;
+            host_end = close;
+            if (close + 1 < auth_end) {
+                if (string::byte_at(body, close + 1) == 58) {
+                    port = parse_port_span(&body, close + 2, auth_end);
                 }
             }
         }
     } else {
-        let colon = string::byte_find(authority, ":");
+        let colon = find_byte_in_range(&body, auth_start, auth_end, 58);
         if (colon >= 0) {
-            host = string::byte_slice(authority, 0, colon);
-            let ptext = string::byte_slice(authority, colon + 1, authority.len());
-            match (ptext.parse_int()) {
-                case some(v) => {
-                    port = v;
-                }
-                case none => {
-                    port = 0;
-                }
-            }
+            host_start = auth_start;
+            host_end = colon;
+            port = parse_port_span(&body, colon + 1, auth_end);
         }
     }
+
     return UrlParts {
-        scheme: scheme,
-        host: host,
+        scheme_start: scheme_start,
+        scheme_end: scheme_end,
+        host_start: host_start,
+        host_end: host_end,
         port: port,
-        path: path,
-        query: query,
-        fragment: fragment
+        path_start: path_start,
+        path_end: path_end,
+        query_start: query_start,
+        query_end: query_end,
+        fragment_start: fragment_start,
+        fragment_end: fragment_end
     };
 }
 
-fn format_host_header(parts: UrlParts) -> String {
-    var host = parts.host;
+fn default_port_span(body: &String, start: Int, end: Int) -> Int {
+    let http = "http";
+    let https = "https";
+    if (range_equal_ci(body, start, end, &http, 0, 4)) {
+        return 80;
+    }
+    if (range_equal_ci(body, start, end, &https, 0, 5)) {
+        return 443;
+    }
+    return 0;
+}
+
+fn url_scheme_equals_ci(url: &String, parts: UrlParts, target: &String) -> Bool {
+    return range_equal_ci(url, parts.scheme_start, parts.scheme_end, target, 0, target.len());
+}
+
+fn url_parts_scheme(url: &String, parts: UrlParts) -> String {
+    if (parts.scheme_start >= parts.scheme_end) {
+        return "";
+    }
+    let raw = string::byte_slice(url.to_string(), parts.scheme_start, parts.scheme_end);
+    return raw.to_lower();
+}
+
+fn url_parts_host(url: &String, parts: UrlParts) -> String {
+    if (parts.host_start >= parts.host_end) {
+        return "";
+    }
+    return string::byte_slice(url.to_string(), parts.host_start, parts.host_end);
+}
+
+fn url_parts_path(url: &String, parts: UrlParts) -> String {
+    if (parts.path_start >= parts.path_end) {
+        return "/";
+    }
+    return string::byte_slice(url.to_string(), parts.path_start, parts.path_end);
+}
+
+fn url_parts_query(url: &String, parts: UrlParts) -> String {
+    if (parts.query_start >= parts.query_end) {
+        return "";
+    }
+    return string::byte_slice(url.to_string(), parts.query_start, parts.query_end);
+}
+
+fn url_parts_fragment(url: &String, parts: UrlParts) -> String {
+    if (parts.fragment_start >= parts.fragment_end) {
+        return "";
+    }
+    return string::byte_slice(url.to_string(), parts.fragment_start, parts.fragment_end);
+}
+
+fn format_host_header(url: &String, parts: UrlParts) -> String {
+    let body = url.to_string();
+    var host = string::byte_slice(body, parts.host_start, parts.host_end);
     if (host.contains(":")) {
         host = "[" + host + "]";
     }
-    let def = default_port(&parts.scheme);
+    let def = default_port_span(&body, parts.scheme_start, parts.scheme_end);
     if (parts.port > 0 && parts.port != def) {
         return format("{}:{}", host, parts.port);
     }
@@ -254,21 +485,21 @@ fn format_host_header(parts: UrlParts) -> String {
 /// 对文本做 URL 百分比编码（保留 RFC 3986 unreserved 字符）。
 pub fn url_encode(text: &String) -> String {
     let bytes = string_to_bytes(text);
-    var out = "";
+    var out: [UInt8] = [];
     for (b in bytes) {
         let v = b as Int;
         if (is_unreserved(v)) {
-            out = out + format("{}", v as Char);
+            out.push(b);
         } else {
-            out = out + pct_hex(v);
+            out.push(37u8);
+            out.push(hex_upper_byte((v >> 4) & 0xF));
+            out.push(hex_upper_byte(v & 0xF));
         }
     }
-    return out;
+    return bytes_to_string(&out);
 }
 
-/// 对 URL 百分比编码文本解码（`%XX` 转回字节后按 UTF-8 解码）。
-pub fn url_decode(text: &String) -> Result<String, Error> {
-    let bytes = string_to_bytes(text);
+fn percent_decode_bytes(bytes: &[UInt8]) -> Result<[UInt8], Error> {
     var out: [UInt8] = [];
     var i = 0;
     while (i < bytes.len()) {
@@ -289,122 +520,212 @@ pub fn url_decode(text: &String) -> Result<String, Error> {
             i += 1;
         }
     }
-    return ok(bytes_to_string(&out));
+    return ok(out);
+}
+
+/// 对 URL 百分比编码文本解码（`%XX` 转回字节后按 UTF-8 解码）。
+pub fn url_decode(text: &String) -> Result<String, Error> {
+    let bytes = string_to_bytes(text);
+    let decoded = percent_decode_bytes(&bytes)?;
+    return ok(bytes_to_string(&decoded));
 }
 
 /// URL 协议名（小写；无协议时为空字符串）。
 pub fn url_parse_scheme(url: &String) -> String {
-    return parse_url_parts(url).scheme;
+    let parts = parse_url_parts(url);
+    return url_parts_scheme(url, parts);
 }
 
 /// URL 主机名（IPv6 去除方括号，去 userinfo）。
 pub fn url_parse_host(url: &String) -> String {
-    return parse_url_parts(url).host;
+    let parts = parse_url_parts(url);
+    return url_parts_host(url, parts);
 }
 
 /// URL 显式端口（未写或非法时为 0）。
 pub fn url_parse_port(url: &String) -> Int {
-    return parse_url_parts(url).port;
+    let parts = parse_url_parts(url);
+    return parts.port;
 }
 
 /// URL 路径部分（无路径时为 `/`）。
 pub fn url_parse_path(url: &String) -> String {
-    return parse_url_parts(url).path;
+    let parts = parse_url_parts(url);
+    return url_parts_path(url, parts);
 }
 
 /// URL 查询串（不含 `?`）。
 pub fn url_parse_query(url: &String) -> String {
-    return parse_url_parts(url).query;
+    let parts = parse_url_parts(url);
+    return url_parts_query(url, parts);
 }
 
 /// URL 片段（不含 `#`）。
 pub fn url_parse_fragment(url: &String) -> String {
-    return parse_url_parts(url).fragment;
+    let parts = parse_url_parts(url);
+    return url_parts_fragment(url, parts);
 }
 
 /// 由各部分组成 URL（端口为 0 或默认端口时省略）。
 pub fn url_build(scheme: &String, host: &String, port: Int, path: &String) -> String {
-    let scheme_text = scheme.trim().to_lower();
-    var host_text = host.trim();
+    let scheme_body = scheme.to_string();
+    let scheme_span = span_trimmed(&scheme_body, 0, scheme_body.len());
+    var scheme_text = "";
+    var si = scheme_span.start;
+    while (si < scheme_span.end) {
+        let b = string::byte_at(scheme_body, si);
+        var lower = b;
+        if (b >= 65 && b <= 90) {
+            lower = b + 32;
+        }
+        scheme_text = scheme_text + format("{}", lower as Char);
+        si += 1;
+    }
+    let host_body = host.to_string();
+    let host_span = span_trimmed(&host_body, 0, host_body.len());
+    var host_text = string::byte_slice(host_body, host_span.start, host_span.end);
     if (host_text.contains(":")) {
         host_text = "[" + host_text + "]";
     }
-    var result = scheme_text + "://" + host_text;
-    let def = default_port(&scheme_text);
+    let path_body = path.to_string();
+    let path_span = span_trimmed(&path_body, 0, path_body.len());
+    let path_slice = string::byte_slice(path_body, path_span.start, path_span.end);
+    var result = "";
+    result = result + scheme_text;
+    result = result + "://";
+    result = result + host_text;
+    let def = default_port_span(&scheme_body, scheme_span.start, scheme_span.end);
     if (port > 0 && port != def) {
         result = result + format(":{}", port);
     }
-    var path_text = path.trim();
-    if (path_text.len() == 0) {
-        path_text = "/";
-    } else if (!path_text.starts_with("/")) {
-        path_text = "/" + path_text;
+    if (path_slice.len() == 0) {
+        result = result + "/";
+    } else if (!path_slice.starts_with("/")) {
+        result = result + "/";
+        result = result + path_slice;
+    } else {
+        result = result + path_slice;
     }
-    return result + path_text;
+    return result;
 }
 
 /// 协议的默认端口（http=80，https=443，其它为 0）。
 pub fn default_port(scheme: &String) -> Int {
-    let lower = scheme.trim().to_lower();
-    if (lower == "http") {
-        return 80;
-    }
-    if (lower == "https") {
-        return 443;
-    }
-    return 0;
+    let body = scheme.to_string();
+    let span = span_trimmed(&body, 0, body.len());
+    let def = default_port_span(&body, span.start, span.end);
+    return def;
 }
 
-fn try_url_decode(text: String) -> String {
-    match (url_decode(&text)) {
-        case ok(v) => {
-            return v;
-        }
-        case err(_) => {
-            return text;
-        }
-    }
-}
-
-fn try_query_decode(text: String) -> String {
-    let bytes = string_to_bytes(&text);
-    var plus = text;
-    if (text.contains("+")) {
-        var replaced = "";
-        for (b in bytes) {
-            if ((b as Int) == 43) {
-                replaced = replaced + " ";
-            } else {
-                replaced = replaced + format("{}", (b as Int) as Char);
+fn decode_query_into(raw: &String, start: Int, end: Int, out: &var [UInt8]) -> Bool {
+    let body = raw.to_string();
+    var i = start;
+    while (i < end) {
+        let b = string::byte_at(body, i);
+        if (b == 43) {
+            out.push(32u8);
+            i += 1;
+        } else if (b == 37) {
+            if (i + 2 >= end) {
+                return false;
             }
+            let hi = hex_value(string::byte_at(body, i + 1));
+            let lo = hex_value(string::byte_at(body, i + 2));
+            if (hi < 0 || lo < 0) {
+                return false;
+            }
+            out.push((hi * 16 + lo) as UInt8);
+            i += 3;
+        } else {
+            out.push(b as UInt8);
+            i += 1;
         }
-        plus = replaced;
     }
-    return try_url_decode(plus);
+    return true;
+}
+
+fn query_decode_range(raw: &String, start: Int, end: Int) -> String {
+    var decoded: [UInt8] = [];
+    if (decode_query_into(raw, start, end, &var decoded)) {
+        return bytes_to_string(&decoded);
+    }
+    let body = raw.to_string();
+    var fallback: [UInt8] = [];
+    var i = start;
+    while (i < end) {
+        let b = string::byte_at(body, i);
+        if (b == 43) {
+            fallback.push(32u8);
+        } else {
+            fallback.push(b as UInt8);
+        }
+        i += 1;
+    }
+    return bytes_to_string(&fallback);
+}
+
+fn query_range_matches(raw: &String, start: Int, end: Int, target: &String) -> Bool {
+    var decoded: [UInt8] = [];
+    if (!decode_query_into(raw, start, end, &var decoded)) {
+        decoded = [];
+        let body = raw.to_string();
+        var i = start;
+        while (i < end) {
+            let b = string::byte_at(body, i);
+            if (b == 43) {
+                decoded.push(32u8);
+            } else {
+                decoded.push(b as UInt8);
+            }
+            i += 1;
+        }
+    }
+    let want = target.to_string();
+    if (decoded.len() != want.len()) {
+        return false;
+    }
+    var k = 0;
+    while (k < decoded.len()) {
+        if ((decoded[k] as Int) != string::byte_at(want, k)) {
+            return false;
+        }
+        k += 1;
+    }
+    return true;
 }
 
 /// 从查询串中读取指定参数（key 匹配，值做 URL 解码；不存在时返回空字符串）。
 pub fn query_get(query: &String, name: &String) -> String {
-    var q = query.trim();
-    if (q.starts_with("?")) {
-        q = string::byte_slice(q, 1, q.len());
+    let body = query.to_string();
+    let span = span_trimmed(&body, 0, body.len());
+    var start = span.start;
+    let end = span.end;
+    if (start < end && string::byte_at(body, start) == 63) {
+        start += 1;
     }
-    let pairs = q.split("&");
-    let target = try_query_decode(name.to_string());
-    for (pair in pairs) {
-        if (pair.len() == 0) {
-            continue;
+    let target = query_decode_range(name, 0, name.len());
+    var seg_start = start;
+    while (seg_start <= end) {
+        let amp = find_byte_in_range(&body, seg_start, end, 38);
+        var seg_end = end;
+        var next_pos = end + 1;
+        if (amp >= 0) {
+            seg_end = amp;
+            next_pos = amp + 1;
         }
-        let eq = string::byte_find(pair, "=");
-        var raw_key = pair;
-        var raw_value = "";
-        if (eq >= 0) {
-            raw_key = string::byte_slice(pair, 0, eq);
-            raw_value = string::byte_slice(pair, eq + 1, pair.len());
+        if (seg_end > seg_start) {
+            let eq = find_byte_in_range(&body, seg_start, seg_end, 61);
+            if (eq >= 0) {
+                if (query_range_matches(&body, seg_start, eq, &target)) {
+                    return query_decode_range(&body, eq + 1, seg_end);
+                }
+            } else {
+                if (query_range_matches(&body, seg_start, seg_end, &target)) {
+                    return query_decode_range(&body, seg_end, seg_end);
+                }
+            }
         }
-        if (try_query_decode(raw_key) == target) {
-            return try_query_decode(raw_value);
-        }
+        seg_start = next_pos;
     }
     return "";
 }
@@ -574,100 +895,164 @@ pub fn status_is_server_error(code: Int) -> Bool {
 
 /// 方法名是否为合法 HTTP token（非空且仅含 token 字符）。
 pub fn method_is_valid(method: &String) -> Bool {
-    let text = method.trim();
-    if (text.len() == 0) {
+    let body = method.to_string();
+    let span = span_trimmed(&body, 0, body.len());
+    if (span.start >= span.end) {
         return false;
     }
-    let bytes = string_to_bytes(&text);
-    for (b in bytes) {
-        if (!is_token_char(b as Int)) {
+    var i = span.start;
+    while (i < span.end) {
+        if (!is_token_char(string::byte_at(body, i))) {
             return false;
         }
+        i += 1;
     }
     return true;
 }
 
 // ---- 导出：头部读写 ----
 
-fn header_lines(headers: &String) -> [String] {
-    let raw = headers.to_string();
-    let parts = raw.split("\n");
-    var out: [String] = [];
-    for (part in parts) {
-        let line = part.trim();
-        if (line.len() > 0) {
-            out.push(line);
-        }
-    }
-    return out;
-}
-
 fn header_get_value(headers: String, name: String) -> String {
-    let target = name.trim().to_lower();
-    let lines = header_lines(&headers);
-    for (line in lines) {
-        let colon = string::byte_find(line, ":");
-        if (colon <= 0) {
+    let body = headers.to_string();
+    let n = body.len();
+    let name_span = span_trimmed(&name, 0, name.len());
+    var pos = 0;
+    while (pos <= n) {
+        let lf = line_end_from(&body, pos);
+        let line_span = span_trimmed(&body, pos, lf);
+        pos = lf + 1;
+        if (line_span.start >= line_span.end) {
             continue;
         }
-        let key = string::byte_slice(line, 0, colon).trim().to_lower();
-        if (key == target) {
-            return string::byte_slice(line, colon + 1, line.len()).trim();
+        var colon = line_span.start;
+        while (colon < line_span.end && string::byte_at(body, colon) != 58) {
+            colon += 1;
+        }
+        if (colon <= line_span.start || colon >= line_span.end) {
+            continue;
+        }
+        let key_span = span_trimmed(&body, line_span.start, colon);
+        if (range_equal_ci(&body, key_span.start, key_span.end, &name, name_span.start, name_span.end)) {
+            let value_span = span_trimmed(&body, colon + 1, line_span.end);
+            return string::byte_slice(body, value_span.start, value_span.end);
         }
     }
     return "";
 }
 
 fn header_has_value(headers: String, name: String) -> Bool {
-    let target = name.trim().to_lower();
-    let lines = header_lines(&headers);
-    for (line in lines) {
-        let colon = string::byte_find(line, ":");
-        if (colon <= 0) {
+    let body = headers.to_string();
+    let n = body.len();
+    let name_span = span_trimmed(&name, 0, name.len());
+    var pos = 0;
+    while (pos <= n) {
+        let lf = line_end_from(&body, pos);
+        let line_span = span_trimmed(&body, pos, lf);
+        pos = lf + 1;
+        if (line_span.start >= line_span.end) {
             continue;
         }
-        let key = string::byte_slice(line, 0, colon).trim().to_lower();
-        if (key == target) {
+        var colon = line_span.start;
+        while (colon < line_span.end && string::byte_at(body, colon) != 58) {
+            colon += 1;
+        }
+        if (colon <= line_span.start || colon >= line_span.end) {
+            continue;
+        }
+        let key_span = span_trimmed(&body, line_span.start, colon);
+        if (range_equal_ci(&body, key_span.start, key_span.end, &name, name_span.start, name_span.end)) {
             return true;
         }
     }
     return false;
 }
 
+fn header_value_contains_ci(headers: String, name: String, needle: String) -> Bool {
+    let body = headers.to_string();
+    let n = body.len();
+    let name_span = span_trimmed(&name, 0, name.len());
+    var pos = 0;
+    while (pos <= n) {
+        let lf = line_end_from(&body, pos);
+        let line_span = span_trimmed(&body, pos, lf);
+        pos = lf + 1;
+        if (line_span.start >= line_span.end) {
+            continue;
+        }
+        var colon = line_span.start;
+        while (colon < line_span.end && string::byte_at(body, colon) != 58) {
+            colon += 1;
+        }
+        if (colon <= line_span.start || colon >= line_span.end) {
+            continue;
+        }
+        let key_span = span_trimmed(&body, line_span.start, colon);
+        if (range_equal_ci(&body, key_span.start, key_span.end, &name, name_span.start, name_span.end)) {
+            let value_span = span_trimmed(&body, colon + 1, line_span.end);
+            return range_contains_ci(&body, value_span.start, value_span.end, &needle);
+        }
+    }
+    return false;
+}
+
 fn header_set_value(headers: String, name: String, value: String) -> String {
-    let target = name.trim().to_lower();
-    let lines = header_lines(&headers);
+    let body = headers.to_string();
+    let n = body.len();
+    let name_span = span_trimmed(&name, 0, name.len());
     var out = "";
-    for (line in lines) {
-        let colon = string::byte_find(line, ":");
-        if (colon > 0) {
-            let key = string::byte_slice(line, 0, colon).trim().to_lower();
-            if (key == target) {
+    var pos = 0;
+    while (pos <= n) {
+        let lf = line_end_from(&body, pos);
+        let line_span = span_trimmed(&body, pos, lf);
+        pos = lf + 1;
+        if (line_span.start >= line_span.end) {
+            continue;
+        }
+        var colon = line_span.start;
+        while (colon < line_span.end && string::byte_at(body, colon) != 58) {
+            colon += 1;
+        }
+        if (colon > line_span.start && colon < line_span.end) {
+            let key_span = span_trimmed(&body, line_span.start, colon);
+            if (range_equal_ci(&body, key_span.start, key_span.end, &name, name_span.start, name_span.end)) {
                 continue;
             }
         }
-        out = out + line + CRLF;
+        out = out + string::byte_slice(body, line_span.start, line_span.end) + CRLF;
     }
-    let header_name = name.trim();
-    if (header_name.len() > 0) {
-        out = out + header_name + ": " + value.trim() + CRLF;
+    if (name_span.start < name_span.end) {
+        let value_span = span_trimmed(&value, 0, value.len());
+        let header_name = string::byte_slice(name, name_span.start, name_span.end);
+        let header_value = string::byte_slice(value, value_span.start, value_span.end);
+        out = out + format("{}: {}\r\n", header_name, header_value);
     }
     return out;
 }
 
 fn header_remove_value(headers: String, name: String) -> String {
-    let target = name.trim().to_lower();
-    let lines = header_lines(&headers);
+    let body = headers.to_string();
+    let n = body.len();
+    let name_span = span_trimmed(&name, 0, name.len());
     var out = "";
-    for (line in lines) {
-        let colon = string::byte_find(line, ":");
-        if (colon > 0) {
-            let key = string::byte_slice(line, 0, colon).trim().to_lower();
-            if (key == target) {
+    var pos = 0;
+    while (pos <= n) {
+        let lf = line_end_from(&body, pos);
+        let line_span = span_trimmed(&body, pos, lf);
+        pos = lf + 1;
+        if (line_span.start >= line_span.end) {
+            continue;
+        }
+        var colon = line_span.start;
+        while (colon < line_span.end && string::byte_at(body, colon) != 58) {
+            colon += 1;
+        }
+        if (colon > line_span.start && colon < line_span.end) {
+            let key_span = span_trimmed(&body, line_span.start, colon);
+            if (range_equal_ci(&body, key_span.start, key_span.end, &name, name_span.start, name_span.end)) {
                 continue;
             }
         }
-        out = out + line + CRLF;
+        out = out + string::byte_slice(body, line_span.start, line_span.end) + CRLF;
     }
     return out;
 }
@@ -723,17 +1108,38 @@ fn body_offset_of(message: String) -> Int {
     return -1;
 }
 
-fn first_line_of(message: String) -> String {
-    let lf = string::byte_find(message, "\n");
-    if (lf < 0) {
-        return message.trim();
+fn first_line_span(text: &String) -> Span {
+    let body = text.to_string();
+    let n = body.len();
+    var lf = 0;
+    while (lf < n && string::byte_at(body, lf) != 10) {
+        lf += 1;
     }
-    return string::byte_slice(message, 0, lf).trim();
+    return span_trimmed(&body, 0, lf);
 }
 
-fn is_chunked_headers(headers: String) -> Bool {
-    let te = header_get_value(headers, "Transfer-Encoding").to_lower();
-    return te.contains("chunked");
+fn range_starts_with_exact(text: &String, start: Int, end: Int, prefix: &String) -> Bool {
+    let body = text.to_string();
+    let pref = prefix.to_string();
+    let m = pref.len();
+    if (end - start < m) {
+        return false;
+    }
+    var i = 0;
+    while (i < m) {
+        if (string::byte_at(body, start + i) != string::byte_at(pref, i)) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// 头部块是否声明 `Transfer-Encoding: chunked`（大小写不敏感；不分配中间字符串）。
+pub fn is_chunked_headers(headers: &String) -> Bool {
+    let name = "Transfer-Encoding";
+    let needle = "chunked";
+    return header_value_contains_ci(headers.to_string(), name, needle);
 }
 
 fn content_length_of(headers: String) -> Int {
@@ -756,45 +1162,100 @@ fn content_length_of(headers: String) -> Int {
 
 // ---- 导出：请求构建 ----
 
+fn normalize_method(method: &String) -> String {
+    let method_text = method.to_string();
+    let span = span_trimmed(&method_text, 0, method_text.len());
+    var verb = "";
+    var valid = true;
+    var i = span.start;
+    while (i < span.end) {
+        let b = string::byte_at(method_text, i);
+        if (!is_token_char(b)) {
+            valid = false;
+        } else {
+            var upper = b;
+            if (b >= 97 && b <= 122) {
+                upper = b - 32;
+            }
+            verb = verb + format("{}", upper as Char);
+        }
+        i += 1;
+    }
+    if (!valid || verb.len() == 0) {
+        return "";
+    }
+    return verb;
+}
+
+// 报文组装放在无提前返回的函数中：tessc 0.6.16 在存在提前返回的函数里不会对
+// 后续 String 重赋值插入 release，导致拼接中间值保留。调用方完成校验后再调用本函数。
+fn compose_request(verb: &String, url: &String, parts: UrlParts, base_headers: &String, payload: &String, needs_length: Bool, has_host: Bool, has_length: Bool, has_connection: Bool) -> String {
+    var out = "";
+    out = out + verb.to_string();
+    out = out + " ";
+    out = out + url_parts_path(url, parts);
+    if (parts.query_start < parts.query_end) {
+        out = out + "?";
+        out = out + url_parts_query(url, parts);
+    }
+    out = out + " HTTP/1.1\r\n";
+    let n = base_headers.len();
+    var pos = 0;
+    while (pos <= n) {
+        let lf = line_end_from(base_headers, pos);
+        let line_span = span_trimmed(base_headers, pos, lf);
+        pos = lf + 1;
+        if (line_span.start >= line_span.end) {
+            continue;
+        }
+        out = out + string::byte_slice(base_headers.to_string(), line_span.start, line_span.end);
+        out = out + "\r\n";
+    }
+    if (!has_host) {
+        out = out + "Host: ";
+        out = out + format_host_header(url, parts);
+        out = out + "\r\n";
+    }
+    if (needs_length && !has_length) {
+        out = out + "Content-Length: ";
+        out = out + format("{}", payload.len());
+        out = out + "\r\n";
+    }
+    if (!has_connection) {
+        out = out + "Connection: close\r\n";
+    }
+    out = out + "\r\n";
+    out = out + payload.to_string();
+    return out;
+}
+
 /// 构建完整 HTTP/1.1 请求报文（文本）。
 ///
 /// 自动补齐 Host（若未提供）、Content-Length（若未提供且需要）、Connection: close（若未提供）。
 pub fn build_request(method: &String, url: &String, headers: &String, body: &String) -> Result<String, Error> {
-    let verb = method.trim().to_upper();
-    if (!method_is_valid(&verb)) {
+    let verb = normalize_method(method);
+    if (verb.len() == 0) {
         return err(Error::new("invalid argument: invalid HTTP method"));
     }
     let parts = parse_url_parts(url);
-    if (parts.scheme.len() == 0 || parts.host.len() == 0) {
+    if (parts.scheme_start >= parts.scheme_end || parts.host_start >= parts.host_end) {
         return err(Error::new("invalid argument: url requires scheme and host"));
     }
-    if (parts.scheme != "http" && parts.scheme != "https") {
-        return err(Error::new(format("unsupported scheme: {}", parts.scheme)));
+    let http_name = "http";
+    let https_name = "https";
+    let is_http = url_scheme_equals_ci(url, parts, &http_name);
+    let is_https = url_scheme_equals_ci(url, parts, &https_name);
+    if (!is_http && !is_https) {
+        return err(Error::new(format("unsupported scheme: {}", url_parts_scheme(url, parts))));
     }
-
-    var target = parts.path;
-    if (parts.query.len() > 0) {
-        target = target + "?" + parts.query;
-    }
-
-    var hdrs = headers.to_string();
-    if (!header_has_value(hdrs, "Host")) {
-        hdrs = header_set_value(hdrs, "Host", format_host_header(parts));
-    }
+    let base_headers = headers.to_string();
     let payload = body.to_string();
     let needs_length = payload.len() > 0 || verb == "POST" || verb == "PUT" || verb == "PATCH";
-    if (needs_length && !header_has_value(hdrs, "Content-Length")) {
-        hdrs = header_set_value(hdrs, "Content-Length", format("{}", payload.len()));
-    }
-    if (!header_has_value(hdrs, "Connection")) {
-        hdrs = header_set_value(hdrs, "Connection", "close");
-    }
-
-    let start = format("{} {} HTTP/1.1", verb, target) + CRLF;
-    if (hdrs.len() > 0) {
-        return ok(start + hdrs + CRLF + payload);
-    }
-    return ok(start + CRLF + payload);
+    let has_host = header_has_value(base_headers, "Host");
+    let has_length = header_has_value(base_headers, "Content-Length");
+    let has_connection = header_has_value(base_headers, "Connection");
+    let request_text = compose_request(&verb, url, parts, &base_headers, &payload, needs_length, has_host, has_length, has_connection);
+    return ok(request_text);
 }
 
 /// 构建 GET 请求报文。
@@ -812,6 +1273,43 @@ pub fn build_post(url: &String, headers: &String, body: &String) -> Result<Strin
 
 // ---- 导出：响应构建 ----
 
+fn compose_response(status: Int, reason: &String, base_headers: &String, payload: &String, has_length: Bool, has_connection: Bool) -> String {
+    var out = "";
+    out = out + "HTTP/1.1 ";
+    out = out + format("{}", status);
+    out = out + " ";
+    let reason_span = span_trimmed(reason, 0, reason.len());
+    if (reason_span.start < reason_span.end) {
+        out = out + string::byte_slice(reason.to_string(), reason_span.start, reason_span.end);
+    } else {
+        out = out + status_text(status);
+    }
+    out = out + "\r\n";
+    let n = base_headers.len();
+    var pos = 0;
+    while (pos <= n) {
+        let lf = line_end_from(base_headers, pos);
+        let line_span = span_trimmed(base_headers, pos, lf);
+        pos = lf + 1;
+        if (line_span.start >= line_span.end) {
+            continue;
+        }
+        out = out + string::byte_slice(base_headers.to_string(), line_span.start, line_span.end);
+        out = out + "\r\n";
+    }
+    if (!has_length) {
+        out = out + "Content-Length: ";
+        out = out + format("{}", payload.len());
+        out = out + "\r\n";
+    }
+    if (!has_connection) {
+        out = out + "Connection: close\r\n";
+    }
+    out = out + "\r\n";
+    out = out + payload.to_string();
+    return out;
+}
+
 /// 构建完整 HTTP/1.1 响应报文。
 ///
 /// 自动补齐 Content-Length（若未提供）与 Connection: close（若未提供）；reason 为空时使用标准短语。
@@ -819,93 +1317,94 @@ pub fn build_response(status: Int, reason: &String, headers: &String, body: &Str
     if (status < 100 || status > 599) {
         return err(Error::new("invalid argument: status code must be 100..599"));
     }
-    var reason_text = reason.trim();
-    if (reason_text.len() == 0) {
-        reason_text = status_text(status);
-    }
-    var hdrs = headers.to_string();
+    let base_headers = headers.to_string();
     let payload = body.to_string();
-    if (!header_has_value(hdrs, "Content-Length")) {
-        hdrs = header_set_value(hdrs, "Content-Length", format("{}", payload.len()));
-    }
-    if (!header_has_value(hdrs, "Connection")) {
-        hdrs = header_set_value(hdrs, "Connection", "close");
-    }
-    let start = format("HTTP/1.1 {} {}", status, reason_text) + CRLF;
-    if (hdrs.len() > 0) {
-        return ok(start + hdrs + CRLF + payload);
-    }
-    return ok(start + CRLF + payload);
+    let has_length = header_has_value(base_headers, "Content-Length");
+    let has_connection = header_has_value(base_headers, "Connection");
+    let response_text = compose_response(status, reason, &base_headers, &payload, has_length, has_connection);
+    return ok(response_text);
 }
 
 /// 构建 `text/plain; charset=utf-8` 文本响应报文。
 pub fn build_text_response(status: Int, body: &String) -> Result<String, Error> {
-    let headers = header_set_value("".to_string(), "Content-Type", "text/plain; charset=utf-8");
+    let headers = "Content-Type: text/plain; charset=utf-8\r\n";
     let reason = status_text(status);
     return build_response(status, &reason, &headers, body);
 }
 
 // ---- 导出：请求解析 ----
 
-fn request_line_of(request: String) -> String {
-    return first_line_of(request);
+fn request_space_part(request: &String, index: Int) -> Span {
+    let body = request.to_string();
+    let line = first_line_span(&body);
+    return space_token_span(&body, line, index);
 }
 
 /// 请求方法（如 `GET`）。
 pub fn request_method(request: &String) -> String {
-    let line = request_line_of(request.to_string());
-    let parts = line.split(" ");
-    if (parts.len() == 0) {
+    let body = request.to_string();
+    let tok = request_space_part(&body, 0);
+    if (!tok.found) {
         return "";
     }
-    return parts[0];
+    return string::byte_slice(body, tok.start, tok.end);
 }
 
 /// 请求目标（如 `/path?query=1`）。
 pub fn request_target(request: &String) -> String {
-    let line = request_line_of(request.to_string());
-    let parts = line.split(" ");
-    if (parts.len() < 2) {
+    let body = request.to_string();
+    let tok = request_space_part(&body, 1);
+    if (!tok.found) {
         return "";
     }
-    return parts[1];
+    return string::byte_slice(body, tok.start, tok.end);
 }
 
 /// 请求版本（如 `HTTP/1.1`）。
 pub fn request_version(request: &String) -> String {
-    let line = request_line_of(request.to_string());
-    let parts = line.split(" ");
-    if (parts.len() < 3) {
+    let body = request.to_string();
+    let tok = request_space_part(&body, 2);
+    if (!tok.found) {
         return "";
     }
-    return parts[2];
+    return string::byte_slice(body, tok.start, tok.end);
 }
 
 /// 请求路径（请求目标中 `?` 之前的部分）。
 pub fn request_path(request: &String) -> String {
-    let target = request_target(request);
-    let q = string::byte_find(target, "?");
-    if (q >= 0) {
-        let path = string::byte_slice(target, 0, q);
-        if (path.len() == 0) {
-            return "/";
-        }
-        return path;
-    }
-    if (target.len() == 0) {
+    let body = request.to_string();
+    let tok = request_space_part(&body, 1);
+    if (!tok.found) {
         return "";
     }
-    return target;
+    var q = tok.start;
+    while (q < tok.end && string::byte_at(body, q) != 63) {
+        q += 1;
+    }
+    if (q < tok.end) {
+        if (q == tok.start) {
+            return "/";
+        }
+        return string::byte_slice(body, tok.start, q);
+    }
+    return string::byte_slice(body, tok.start, tok.end);
 }
 
 /// 请求查询串（请求目标中 `?` 之后的部分，不含 `?`）。
 pub fn request_query(request: &String) -> String {
-    let target = request_target(request);
-    let q = string::byte_find(target, "?");
-    if (q < 0) {
+    let body = request.to_string();
+    let tok = request_space_part(&body, 1);
+    if (!tok.found) {
         return "";
     }
-    return string::byte_slice(target, q + 1, target.len());
+    var q = tok.start;
+    while (q < tok.end && string::byte_at(body, q) != 63) {
+        q += 1;
+    }
+    if (q >= tok.end) {
+        return "";
+    }
+    return string::byte_slice(body, q + 1, tok.end);
 }
 
 /// 请求头部块（不含起始行与末尾空行）。
@@ -913,10 +1412,55 @@ pub fn request_headers(request: &String) -> String {
     return header_block_of(request.to_string());
 }
 
+fn first_line_end_of(text: &String) -> Int {
+    let body = text.to_string();
+    let n = body.len();
+    var i = 0;
+    while (i < n && string::byte_at(body, i) != 10) {
+        i += 1;
+    }
+    if (i < n) {
+        return i + 1;
+    }
+    return -1;
+}
+
+fn header_get_from(body: &String, start: Int, name: &String) -> String {
+    let text = body.to_string();
+    let n = text.len();
+    if (start < 0) {
+        return "";
+    }
+    let name_span = span_trimmed(name, 0, name.len());
+    var pos = start;
+    while (pos <= n) {
+        let lf = line_end_from(&text, pos);
+        let line_span = span_trimmed(&text, pos, lf);
+        pos = lf + 1;
+        if (line_span.start >= line_span.end) {
+            return "";
+        }
+        var colon = line_span.start;
+        while (colon < line_span.end && string::byte_at(text, colon) != 58) {
+            colon += 1;
+        }
+        if (colon <= line_span.start || colon >= line_span.end) {
+            continue;
+        }
+        let key_span = span_trimmed(&text, line_span.start, colon);
+        if (range_equal_ci(&text, key_span.start, key_span.end, name, name_span.start, name_span.end)) {
+            let value_span = span_trimmed(&text, colon + 1, line_span.end);
+            return string::byte_slice(text, value_span.start, value_span.end);
+        }
+    }
+    return "";
+}
+
 /// 读取请求中指定头的值。
 pub fn request_header(request: &String, name: &String) -> String {
-    let hdrs = request_headers(request);
-    return header_get(&hdrs, name);
+    let body = request.to_string();
+    let start = first_line_end_of(&body);
+    return header_get_from(&body, start, name);
 }
 
 /// 读取请求体（Transfer-Encoding: chunked 时自动解码）。
@@ -928,7 +1472,7 @@ pub fn request_body(request: &String) -> Result<String, Error> {
     }
     let raw = string::byte_slice(text, off, text.len());
     let hdrs = request_headers(request);
-    if (is_chunked_headers(hdrs)) {
+    if (is_chunked_headers(&hdrs)) {
         return decode_chunked(&raw);
     }
     let len = content_length_of(hdrs);
@@ -940,21 +1484,21 @@ pub fn request_body(request: &String) -> Result<String, Error> {
 
 // ---- 导出：响应解析 ----
 
-fn status_parts_of(response: String) -> [String] {
-    let line = first_line_of(response);
-    return line.split(" ");
-}
-
 /// 解析响应状态行并返回状态码（格式非法时返回 protocol error）。
 pub fn response_status(response: &String) -> Result<Int, Error> {
-    let parts = status_parts_of(response.to_string());
-    if (parts.len() < 2) {
+    let body = response.to_string();
+    let line = first_line_span(&body);
+    let version_tok = space_token_span(&body, line, 0);
+    let code_tok = space_token_span(&body, line, 1);
+    if (!version_tok.found || !code_tok.found) {
         return err(Error::new("protocol error: malformed status line"));
     }
-    if (!parts[0].starts_with("HTTP/")) {
+    let http_prefix = "HTTP/";
+    if (!range_starts_with_exact(&body, version_tok.start, version_tok.end, &http_prefix)) {
         return err(Error::new("protocol error: response does not start with HTTP/"));
     }
-    match (parts[1].parse_int()) {
+    let code_text = string::byte_slice(body, code_tok.start, code_tok.end);
+    match (code_text.parse_int()) {
         case some(code) => {
             if (code < 100 || code > 599) {
                 return err(Error::new("protocol error: status code out of range"));
@@ -969,39 +1513,37 @@ pub fn response_status(response: &String) -> Result<Int, Error> {
 
 /// 响应版本（如 `HTTP/1.1`）。
 pub fn response_version(response: &String) -> String {
-    let parts = status_parts_of(response.to_string());
-    if (parts.len() == 0) {
+    let body = response.to_string();
+    let line = first_line_span(&body);
+    let tok = space_token_span(&body, line, 0);
+    if (!tok.found) {
         return "";
     }
-    return parts[0];
+    return string::byte_slice(body, tok.start, tok.end);
 }
 
 /// 响应原因短语（无短语时返回标准短语）。
 pub fn response_reason(response: &String) -> String {
-    let parts = status_parts_of(response.to_string());
-    if (parts.len() >= 3) {
-        var out = "";
-        var i = 2;
-        while (i < parts.len()) {
-            if (i > 2) {
-                out = out + " ";
-            }
-            out = out + parts[i];
-            i += 1;
-        }
-        return out;
+    let body = response.to_string();
+    let line = first_line_span(&body);
+    let first = space_token_span(&body, line, 0);
+    let second = space_token_span(&body, line, 1);
+    if (!first.found || !second.found) {
+        return "";
     }
-    if (parts.len() == 2) {
-        match (parts[1].parse_int()) {
-            case some(code) => {
-                return status_text(code);
-            }
-            case none => {
-                return "";
-            }
+    let third = space_token_span(&body, line, 2);
+    if (third.found) {
+        return string::byte_slice(body, second.end + 1, line.end);
+    }
+    let code_text = string::byte_slice(body, second.start, second.end);
+    match (code_text.parse_int()) {
+        case some(code) => {
+            return status_text(code);
+        }
+        case none => {
+            return "";
         }
     }
-    return "";
 }
 
 /// 响应头部块（不含状态行与末尾空行）。
@@ -1011,8 +1553,9 @@ pub fn response_headers(response: &String) -> String {
 
 /// 读取响应中指定头的值。
 pub fn response_header(response: &String, name: &String) -> String {
-    let hdrs = response_headers(response);
-    return header_get(&hdrs, name);
+    let body = response.to_string();
+    let start = first_line_end_of(&body);
+    return header_get_from(&body, start, name);
 }
 
 /// 读取响应体（chunked 自动解码；Content-Length 存在时按长度截取）。
@@ -1024,7 +1567,7 @@ pub fn response_body(response: &String) -> Result<String, Error> {
     }
     var raw = string::byte_slice(text, off, text.len());
     let hdrs = response_headers(response);
-    if (is_chunked_headers(hdrs)) {
+    if (is_chunked_headers(&hdrs)) {
         return decode_chunked(&raw);
     }
     let len = content_length_of(hdrs);
@@ -1039,15 +1582,22 @@ pub fn response_body(response: &String) -> Result<String, Error> {
 
 // ---- 导出：传输编码 ----
 
-fn parse_hex_size(text: String) -> Int {
-    let value = text.trim();
-    if (value.len() == 0) {
+fn parse_hex_size_bytes(bytes: &[UInt8], start: Int, end: Int) -> Int {
+    var first = start;
+    var last = end;
+    while (first < last && (bytes[first] == 32u8 || bytes[first] == 9u8 || bytes[first] == 10u8 || bytes[first] == 13u8)) {
+        first += 1;
+    }
+    while (last > first && (bytes[last - 1] == 32u8 || bytes[last - 1] == 9u8 || bytes[last - 1] == 10u8 || bytes[last - 1] == 13u8)) {
+        last -= 1;
+    }
+    if (first >= last) {
         return -1;
     }
     var acc = 0;
-    let bytes = string_to_bytes(&value);
-    for (b in bytes) {
-        let v = hex_value(b as Int);
+    var i = first;
+    while (i < last) {
+        let v = hex_value(bytes[i] as Int);
         if (v < 0) {
             return -1;
         }
@@ -1055,6 +1605,7 @@ fn parse_hex_size(text: String) -> Int {
             return -1;
         }
         acc = (acc << 4) | v;
+        i += 1;
     }
     return acc;
 }
@@ -1063,98 +1614,155 @@ fn chunk_hex(value: Int) -> String {
     if (value == 0) {
         return "0";
     }
-    var digits = "";
+    var reversed: [UInt8] = [];
     var v = value;
     while (v > 0) {
-        digits = hex_digit_lower(v & 0xF) + digits;
+        reversed.push(hex_lower_byte(v & 0xF));
         v = v >> 4;
     }
-    return digits;
+    var out: [UInt8] = [];
+    var i = reversed.len();
+    while (i > 0) {
+        i -= 1;
+        out.push(reversed[i]);
+    }
+    return bytes_to_string(&out);
 }
 
-/// 解码 `Transfer-Encoding: chunked` 消息体。
-pub fn decode_chunked(body: &String) -> Result<String, Error> {
-    let text = body.to_string();
-    var out: [UInt8] = [];
+/// 在字节层面按 chunked 格式解析消息体；`collect` 为 false 时只做完整性扫描。
+fn chunked_parse(body: &[UInt8], collect: Bool, out: &var [UInt8]) -> Result<Unit, Error> {
+    let n = body.len();
     var pos = 0;
     var done = false;
     while (!done) {
-        if (pos >= text.len()) {
+        if (pos >= n) {
             return err(Error::new("protocol error: truncated chunked body"));
         }
-        let remainder = string::byte_slice(text, pos, text.len());
-        var line_len = string::byte_find(remainder, "\r\n");
-        var sep_len = 2;
-        if (line_len < 0) {
-            line_len = string::byte_find(remainder, "\n");
-            sep_len = 1;
+        var line_end = -1;
+        var sep_len = 0;
+        var scan = pos;
+        while (scan < n) {
+            if (body[scan] == 13u8) {
+                if (scan + 1 < n && body[scan + 1] == 10u8) {
+                    line_end = scan;
+                    sep_len = 2;
+                    break;
+                }
+            } else if (body[scan] == 10u8) {
+                line_end = scan;
+                sep_len = 1;
+                break;
+            }
+            scan += 1;
         }
-        if (line_len < 0) {
+        if (line_end < 0) {
             return err(Error::new("protocol error: malformed chunk size line"));
         }
-        let size_line = string::byte_slice(remainder, 0, line_len);
-        var size_text = size_line;
-        let semi = string::byte_find(size_text, ";");
-        if (semi >= 0) {
-            size_text = string::byte_slice(size_text, 0, semi);
+        var size_end = line_end;
+        var k = pos;
+        while (k < line_end) {
+            if (body[k] == 59u8) {
+                size_end = k;
+                break;
+            }
+            k += 1;
         }
-        size_text = size_text.trim();
-        let size = parse_hex_size(size_text);
+        let size = parse_hex_size_bytes(body, pos, size_end);
         if (size < 0) {
             return err(Error::new("protocol error: invalid chunk size"));
         }
-        pos = pos + line_len + sep_len;
+        pos = line_end + sep_len;
         if (size == 0) {
             done = true;
         } else {
-            if (pos + size > text.len()) {
+            if (pos + size > n) {
                 return err(Error::new("protocol error: truncated chunk data"));
             }
-            let chunk = string::byte_slice(text, pos, pos + size);
-            let chunk_bytes = string_to_bytes(&chunk);
-            for (b in chunk_bytes) {
-                out.push(b);
+            if (collect) {
+                var j = 0;
+                while (j < size) {
+                    out.push(body[pos + j]);
+                    j += 1;
+                }
             }
             pos = pos + size;
-            let tail = string::byte_slice(text, pos, text.len());
-            if (tail.starts_with("\r\n")) {
+            if (pos + 2 <= n && body[pos] == 13u8 && body[pos + 1] == 10u8) {
                 pos += 2;
-            } else if (tail.starts_with("\n")) {
+            } else if (pos < n && body[pos] == 10u8) {
                 pos += 1;
             } else {
                 return err(Error::new("protocol error: missing chunk terminator"));
             }
         }
     }
-    return ok(bytes_to_string(&out));
+    return ok(());
+}
+
+/// 解码 `Transfer-Encoding: chunked` 消息体原始字节。
+pub fn chunked_decode_bytes(body: &[UInt8]) -> Result<[UInt8], Error> {
+    var out: [UInt8] = [];
+    match (chunked_parse(body, true, &var out)) {
+        case ok(_) => {
+            return ok(out);
+        }
+        case err(e) => {
+            return err(e);
+        }
+    }
+}
+
+/// 判断 chunked 消息体是否已包含完整的终止 chunk（字节层面扫描，不分配解码缓冲）。
+pub fn chunked_bytes_complete(body: &[UInt8]) -> Bool {
+    var sink: [UInt8] = [];
+    match (chunked_parse(body, false, &var sink)) {
+        case ok(_) => {
+            return true;
+        }
+        case err(_) => {
+            return false;
+        }
+    }
+}
+
+/// 解码 `Transfer-Encoding: chunked` 消息体。
+pub fn decode_chunked(body: &String) -> Result<String, Error> {
+    let bytes = string_to_bytes(body);
+    let decoded = chunked_decode_bytes(&bytes)?;
+    return ok(bytes_to_string(&decoded));
 }
 
 /// 将文本编码为单个 chunk 的 `Transfer-Encoding: chunked` 消息体。
 pub fn encode_chunked(body: &String) -> String {
     let payload = body.to_string();
     let size = payload.len();
+    var out = "";
     if (size == 0) {
-        return "0\r\n\r\n";
+        out = out + "0\r\n\r\n";
+    } else {
+        out = out + chunk_hex(size);
+        out = out + "\r\n";
+        out = out + payload;
+        out = out + "\r\n0\r\n\r\n";
     }
-    return chunk_hex(size) + "\r\n" + payload + "\r\n0\r\n\r\n";
+    return out;
 }
 
 // ---- 导出：base64 与认证 ----
 
-fn b64_char(index: Int) -> String {
+fn b64_byte(index: Int) -> UInt8 {
     if (index < 26) {
-        return format("{}", (65 + index) as Char);
+        return (65 + index) as UInt8;
     }
     if (index < 52) {
-        return format("{}", (71 + index) as Char);
+        return (71 + index) as UInt8;
     }
     if (index < 62) {
-        return format("{}", (index - 4) as Char);
+        return (index - 4) as UInt8;
     }
     if (index == 62) {
-        return "+";
+        return 43u8;
     }
-    return "/";
+    return 47u8;
 }
 
 fn b64_value(b: Int) -> Int {
@@ -1178,7 +1786,7 @@ fn b64_value(b: Int) -> Int {
 
 /// 标准 Base64 编码（带 `=` 填充）。
 pub fn base64_encode(data: &[UInt8]) -> String {
-    var out = "";
+    var out: [UInt8] = [];
     var i = 0;
     let n = data.len();
     while (i < n) {
@@ -1199,16 +1807,21 @@ pub fn base64_encode(data: &[UInt8]) -> String {
         let c1 = ((b0 & 0x03) << 4) | (b1 >> 4);
         let c2 = ((b1 & 0x0F) << 2) | (b2 >> 6);
         let c3 = b2 & 0x3F;
+        out.push(b64_byte(c0));
+        out.push(b64_byte(c1));
         if (have1 && have2) {
-            out = out + b64_char(c0) + b64_char(c1) + b64_char(c2) + b64_char(c3);
+            out.push(b64_byte(c2));
+            out.push(b64_byte(c3));
         } else if (have1) {
-            out = out + b64_char(c0) + b64_char(c1) + b64_char(c2) + "=";
+            out.push(b64_byte(c2));
+            out.push(61u8);
         } else {
-            out = out + b64_char(c0) + b64_char(c1) + "==";
+            out.push(61u8);
+            out.push(61u8);
         }
         i += 3;
     }
-    return out;
+    return bytes_to_string(&out);
 }
 
 /// 标准 Base64 解码（忽略空白；非法字符/长度返回 invalid argument）。
@@ -1264,7 +1877,8 @@ pub fn base64_decode(text: &String) -> Result<[UInt8], Error> {
 
 /// 构建 Basic 认证头值（`Basic <base64(username:password)>`）。
 pub fn basic_auth_header(username: &String, password: &String) -> String {
-    let raw = username.to_string() + ":" + password.to_string();
+    let raw = format("{}:{}", username.to_string(), password.to_string());
     let bytes = string_to_bytes(&raw);
-    return "Basic " + base64_encode(&bytes);
+    let encoded = base64_encode(&bytes);
+    return format("Basic {}", encoded);
 }

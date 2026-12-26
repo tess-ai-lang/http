@@ -13,6 +13,7 @@
 // - 导出函数签名须满足 Tess v0.6.7 L2 插件的 FFI 安全类型集（不使用结构体/枚举作导出类型）；
 // - 导出层参数一律复制后再下传，避免跨 FFI 借用语义问题。
 
+import std::string;
 import "http.tess" as http;
 import "client.tess" as client;
 import "server.tess" as server;
@@ -37,7 +38,14 @@ fn plugin_copy_bytes(data: &[UInt8]) -> [UInt8] {
 }
 
 fn plugin_is_error_kind(message: String, kind: String) -> Bool {
-    return message.starts_with(kind + ": ");
+    let prefix_len = kind.len();
+    if (message.len() < prefix_len + 2) {
+        return false;
+    }
+    if (!message.starts_with(kind)) {
+        return false;
+    }
+    return string::byte_at(message, prefix_len) == 58 && string::byte_at(message, prefix_len + 1) == 32;
 }
 
 // ---- 导出：元数据 ----
@@ -49,7 +57,7 @@ pub fn package_name() -> String {
 
 /// 组件包版本（本文件内直接维护）。
 pub fn package_version() -> String {
-    return "0.1.0";
+    return "0.1.1";
 }
 
 /// 组件包目标平台（本文件内直接维护）。
@@ -69,7 +77,7 @@ pub fn max_response_size() -> Int {
 
 /// 默认 User-Agent 值。
 pub fn default_user_agent() -> String {
-    return "tess.http/0.1.0";
+    return "tess.http/0.1.1";
 }
 
 // ---- 导出：错误判定 ----

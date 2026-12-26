@@ -99,6 +99,13 @@ test "url parse and build" {
     let root_only = "http://example.com";
     assert(http::url_parse_path(&root_only) == "/", "default path");
 
+    let mixed_case = "  HTTP://Example.com/Path?A=1#Frag  ";
+    assert(http::url_parse_scheme(&mixed_case) == "http", "scheme lowercased and trimmed");
+    assert(http::url_parse_host(&mixed_case) == "Example.com", "host preserves case");
+    assert(http::url_parse_path(&mixed_case) == "/Path", "path parsed after trim");
+    assert(http::url_parse_query(&mixed_case) == "A=1", "query parsed");
+    assert(http::url_parse_fragment(&mixed_case) == "Frag", "fragment parsed");
+
     let http_scheme = "http";
     let https_scheme = "https";
     let ftp_scheme = "ftp";
@@ -125,6 +132,16 @@ test "query get" {
     assert(http::query_get(&query, &name_c) == "x y", "plus decoded as space");
     assert(http::query_get(&query, &name_flag) == "", "flag value empty");
     assert(http::query_get(&query, &name_missing) == "", "missing param empty");
+
+    let bad_pct = "x=a%ZZb&y=ok";
+    let name_x = "x";
+    let name_y = "y";
+    assert(http::query_get(&bad_pct, &name_x) == "a%ZZb", "invalid percent falls back to raw");
+    assert(http::query_get(&bad_pct, &name_y) == "ok", "later params still parsed");
+    let encoded_name = "na%6De";
+    let name_value = "v";
+    let encoded_query = "name=v";
+    assert(http::query_get(&encoded_query, &encoded_name) == "v", "encoded key name matched");
 }
 
 test "status and method" {
@@ -289,4 +306,89 @@ test "base64 and basic auth" {
     let user = "user";
     let pass = "pass";
     assert(http::basic_auth_header(&user, &pass) == "Basic dXNlcjpwYXNz", "basic auth header");
+}
+
+test "linear text builders regression" {
+    var raw_bytes: [UInt8] = [];
+    var i = 0;
+    while (i < 2000) {
+        raw_bytes.push((65 + (i % 26)) as UInt8);
+        i += 1;
+    }
+    let large = http::bytes_to_string(&raw_bytes);
+    assert(large.len() == 2000, "large bytes_to_string length");
+    assert(large.starts_with("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), "large bytes_to_string prefix");
+    assert(large.ends_with("ABCDEFGHIJKLMNOPQRSTUVWX"), "large bytes_to_string suffix");
+
+    var mixed: [UInt8] = [65u8, 0xFFu8, 255u8, 66u8];
+    let fixed = http::bytes_to_string(&mixed);
+    assert(fixed.len() == 8, "invalid bytes replaced with U+FFFD");
+
+    var spaced: [UInt8] = [];
+    i = 0;
+    while (i < 300) {
+        if (i % 10 == 0) {
+            spaced.push(32u8);
+        } else {
+            spaced.push((97 + (i % 26)) as UInt8);
+        }
+        i += 1;
+    }
+    let long_url = http::bytes_to_string(&spaced);
+    let encoded_url = http::url_encode(&long_url);
+    assert(encoded_url.len() == 360, "long url_encode length");
+    assert(ok_text(http::url_decode(&encoded_url), "long url_decode") == long_url, "long url round trip");
+}
+
+test "bulk headers and response build regression" {
+    var headers = "";
+    var k = 0;
+    while (k < 50) {
+        let name = format("X-H-{}", k);
+        let value = format("v{}", k);
+        let next = http::header_set(&headers, &name, &value);
+        headers = next;
+        k += 1;
+    }
+    let first = "X-H-0";
+    let last = "X-H-49";
+    let mid = "X-H-25";
+    assert(http::header_get(&headers, &first) == "v0", "bulk first header");
+    assert(http::header_get(&headers, &last) == "v49", "bulk last header");
+    let replacement = "application/json";
+    let replaced = http::header_set(&headers, &mid, &replacement);
+    assert(http::header_get(&replaced, &mid) == "application/json", "bulk replace header");
+    let removed = http::header_remove(&replaced, &mid);
+    assert(!http::header_has(&removed, &mid), "bulk remove header");
+    assert(http::header_has(&removed, &last), "bulk remove keeps others");
+
+    let body = "payload body";
+    let resp = ok_text(http::build_response(200, &first, &replaced, &body), "bulk build_response");
+    assert(resp.starts_with("HTTP/1.1 200 X-H-0\r\n"), "bulk custom reason");
+    assert(resp.contains("Content-Length: 12\r\n"), "bulk content length");
+    assert(resp.ends_with("\r\n\r\npayload body"), "bulk body tail");
+    assert(http::response_header(&resp, &last) == "v49", "bulk response header kept");
+}
+
+test "chunked byte helpers regression" {
+    let raw = "4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\n\r\n";
+    let raw_bytes = http::string_to_bytes(&raw);
+    assert(http::chunked_bytes_complete(&raw_bytes), "complete chunked bytes");
+    let decoded = ok_bytes(http::chunked_decode_bytes(&raw_bytes), "chunked_decode_bytes");
+    assert(http::bytes_to_string(&decoded) == "Wikipedia", "chunked bytes decode");
+    let partial = "5\r\nhello\r\n";
+    let partial_bytes = http::string_to_bytes(&partial);
+    assert(!http::chunked_bytes_complete(&partial_bytes), "incomplete chunked bytes");
+
+    var big: [UInt8] = [];
+    var j = 0;
+    while (j < 400) {
+        big.push(97u8);
+        j += 1;
+    }
+    let big_text = http::bytes_to_string(&big);
+    let big_body = format("190\r\n{}\r\n0\r\n\r\n", big_text);
+    let big_decoded = ok_text(http::decode_chunked(&big_body), "decode big chunk");
+    assert(big_decoded.len() == 400, "big chunk decode length");
+    assert(big_decoded.starts_with("aaaa"), "big chunk content");
 }

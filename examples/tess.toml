@@ -6,4 +6,4 @@ version = "0.1.0"
 plugin-mode = "static"
 
 [plugins.tess_http]
-tlb = "libs/tess.http.0.1.0.tlb"
+tlb = "libs/tess.http.0.1.1.tlb"

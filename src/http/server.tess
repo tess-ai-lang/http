@@ -67,21 +67,11 @@ fn content_length_of_headers(header_text: String) -> Int {
 }
 
 fn headers_are_chunked(header_text: String) -> Bool {
-    let name = "Transfer-Encoding".to_string();
-    let value = http::header_get(&header_text, &name).to_lower();
-    return value.contains("chunked");
+    return http::is_chunked_headers(&header_text);
 }
 
 fn chunked_complete(body_bytes: [UInt8]) -> Bool {
-    let text = http::bytes_to_string(&body_bytes);
-    match (http::decode_chunked(&text)) {
-        case ok(_) => {
-            return true;
-        }
-        case err(_) => {
-            return false;
-        }
-    }
+    return http::chunked_bytes_complete(&body_bytes);
 }
 
 // ---- 导出：监听与接受 ----

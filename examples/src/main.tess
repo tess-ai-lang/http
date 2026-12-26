@@ -1,5 +1,5 @@
 // Tess.Http HTTP 插件示例项目（独立 L2 插件宿主，单入口 + 子命令）
-// 运行（在 examples 目录下，需先生成同目录的 tess.http.0.1.0.tlb）：
+// 运行（在 examples 目录下，需先生成 libs/tess.http.0.1.1.tlb）：
 //   tessc run src/main.tess -- url-encode "a b"
 //   tessc run src/main.tess -- url-decode "a%20b"
 //   tessc run src/main.tess -- parse-url "http://example.com:8080/a?x=1"

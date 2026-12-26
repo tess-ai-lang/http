@@ -12,6 +12,16 @@
 - **统一错误处理**：错误消息带类别前缀（`invalid argument:` / `protocol error:` / `unsupported scheme:` / `timeout:` 等），提供 `is_timeout` 等判定函数
 - **协议边界**：仅支持 HTTP/1.1 明文；`https` 返回 `unsupported scheme: https (TLS not supported)`
 
+## 内存与字符串构建（0.1.1）
+
+- 报告 `tailor-server/output/memory-leak-report.md` 指出 tessc 0.6.15 下字符串 `+` / `format(...)` 的中间 String 不回收且呈 O(n²) 增长。tessc 0.6.16 已修复表达式临时值与重赋值中间 String 的回收，但 `trim()` / `to_lower()` / `split()` 等运行时返回值、`[String]` 数组元素以及含提前返回函数内的 String 重赋值仍会保留；本插件 0.1.1 完成插件侧低分配改造：
+  - `bytes_to_string` 改为 32 码点分块聚合后再拼入结果串，不再逐字符整串拼接；
+  - 头部读写、请求/响应解析与 URL/查询参数解析改为基于字节下标的范围扫描（`Span`），不再分配 `trim`/`to_lower`/`split` 中间字符串与 `[String]` 数组；
+  - `build_request` / `build_response` 校验与报文组装分离，组装函数无提前返回并使用逐段重赋值，确保编译器插入旧值回收；
+  - `url_encode`、`base64_encode`、`chunk_hex` 使用 `[UInt8]` 缓冲累积后一次性转回 String；`decode_chunked` 与 `client/server` chunked 完整性判定直接做字节线性扫描；
+  - `is_error_kind` 等错误判定不再拼接 `kind + ": "`。
+- 公开导出 API 与返回语义保持不变；建议宿主使用 tessc 0.6.16+ 构建以同时获得运行时中间 String 回收修复。
+
 ## 与 Tess.Net 的关系
 
 `client.tess` / `server.tess` 通过 `import plugin::tess_net;` 依赖 Tess.Net 插件，根 `tess.toml` 以 `[plugins.tess_net]`（`export = "static"`）声明依赖，`build.ps1` 在构建时：
@@ -36,16 +46,16 @@ src/http/
   client.tess                 客户端（连接/发送/读取/单次请求/便捷函数）
   server.tess                 服务端辅助（监听/接受/读请求/写响应/关闭）
 dist/
-  tess.http.0.1.0.tlb         插件专用库（不纳入 Git）
+  tess.http.0.1.1.tlb         插件专用库（不纳入 Git）
 tests/
   http_protocol_test.tess     纯协议层单元测试（tessc test，直接导入源码）
   http_plugin_smoke.tess      插件导出层冒烟校验程序（tessc run）
 examples/
-  tess.toml                   独立示例项目清单（[plugins.tess_http] 引用同目录 .tlb）
+  tess.toml                   独立示例项目清单（[plugins.tess_http] 引用 libs/ 下 .tlb）
   build.ps1                   示例构建脚本
   src/main.tess               单入口示例宿主（url-encode / url-decode / parse-url / status / get / serve / demo）
   README.md                   示例运行说明
-  tess.http.0.1.0.tlb         插件专用库副本（build.ps1 -OutputDir examples 产出，不纳入 Git）
+  libs/tess.http.0.1.1.tlb    插件专用库副本（build.ps1 -OutputDir examples/libs 产出，不纳入 Git）
 ```
 
 ## 构建 `.tlb`
@@ -87,7 +97,7 @@ version = "0.1.0"
 plugin-mode = "static"
 
 [plugins.tess_http]
-tlb = "tess.http.0.1.0.tlb"   # 相对清单目录，不得含 ..
+tlb = "tess.http.0.1.1.tlb"   # 相对清单目录，不得含 ..
 ```
 
 宿主源码：
@@ -118,14 +128,14 @@ tessc test tests/http_protocol_test.tess
 tessc run tests/http_plugin_smoke.tess
 
 # 构建并运行示例
-powershell -File build.ps1 -OutputDir examples
+powershell -File build.ps1 -OutputDir examples/libs
 powershell -File examples/build.ps1
 examples\dist\tess_http_examples.exe demo
 ```
 
 示例子命令：`url-encode <text>`、`url-decode <text>`、`parse-url <url>`、`status <code>`、`get <url> [timeout_ms]`、`serve [port]`、`demo`。
 
-> 工具链说明（tessc 0.6.14）：自举端「宿主消费带依赖的插件」依赖物化尚未实现，宿主清单需同时声明 `[plugins.tess_net]` 才能静态编译含 `import plugin::tess_net` 的插件源码。仓库根 `tess.toml` 已声明，因此 `tessc run tests/http_plugin_smoke.tess` 正常；`examples/tess.toml` 仅声明 `tess_http`，`examples/build.ps1` 的静态构建会报 `E9005 unknown plugin tess_net`，可改用动态模式验证示例（见 `examples/README.md`）。
+> 工具链说明（tessc 0.6.16）：宿主消费带依赖插件的依赖物化已可用；`examples/tess.toml` 仅声明 `tess_http` 时，`examples/build.ps1` 的静态构建已验证可直接成功（自动打包 `tess_http` 与 `tess_net`）。
 
 ## 插件导出 API（`plugin::tess_http`）
 
@@ -137,7 +147,7 @@ examples\dist\tess_http_examples.exe demo
 | --- | --- | --- |
 | `package_name()` / `package_version()` / `package_platform()` | `String` | 包名 `tess.http`、版本、目标平台（`win-x64`/`posix-x64`） |
 | `default_timeout_ms()` / `max_response_size()` | `Int` | 默认超时 10000、响应缓冲上限 16777216 |
-| `default_user_agent()` | `String` | `tess.http/0.1.0` |
+| `default_user_agent()` | `String` | `tess.http/0.1.1` |
 | `is_error_kind(message, kind)` | `Bool` | 错误消息是否属于指定类别前缀 |
 | `is_timeout` / `is_invalid_argument` / `is_protocol_error` / `is_unsupported_scheme` / `is_closed` / `is_connection_refused` | `Bool` | 常用错误类别判定 |
 
@@ -221,5 +231,5 @@ examples\dist\tess_http_examples.exe demo
 
 ## 平台说明
 
-- Windows 后端已在 Windows 11 x64（tessc 0.6.14）完成构建、协议单测、插件冒烟与示例端到端验证。
+- Windows 后端已在 Windows 11 x64（tessc 0.6.16）完成构建、协议单测、插件冒烟、示例端到端验证与内存探针验证。
 - POSIX 目标可复用同一份 HTTP 源码，仅需提供 posix 版 `tess.net` `.tlb`；当前仓库未在 Linux 宿主实机运行验证。
