@@ -1724,6 +1724,101 @@ pub fn chunked_bytes_complete(body: &[UInt8]) -> Bool {
     }
 }
 
+fn parse_hex_size_text(text: &String, start: Int, end: Int) -> Int {
+    let source = text.to_string();
+    var first = start;
+    var last = end;
+    while (first < last && is_ws_byte(string::byte_at(source, first))) {
+        first += 1;
+    }
+    while (last > first && is_ws_byte(string::byte_at(source, last - 1))) {
+        last -= 1;
+    }
+    if (first >= last) {
+        return -1;
+    }
+    var acc = 0;
+    var i = first;
+    while (i < last) {
+        let v = hex_value(string::byte_at(source, i));
+        if (v < 0) {
+            return -1;
+        }
+        if (acc > 0x07FFFFFF) {
+            return -1;
+        }
+        acc = (acc << 4) | v;
+        i += 1;
+    }
+    return acc;
+}
+
+/// 判断字符串中从 `start` 字节偏移开始的 chunked 消息体是否已包含完整的终止 chunk
+/// （按字符串字节下标扫描，不分配 `[UInt8]` 缓冲；语义与 `chunked_bytes_complete` 一致）。
+pub fn chunked_text_complete(text: &String, start: Int) -> Bool {
+    let source = text.to_string();
+    let n = source.len();
+    var pos = start;
+    if (pos < 0) {
+        pos = 0;
+    }
+    while (true) {
+        if (pos >= n) {
+            return false;
+        }
+        var line_end = -1;
+        var sep_len = 0;
+        var scan = pos;
+        while (scan < n) {
+            let b = string::byte_at(source, scan);
+            if (b == 13) {
+                if (scan + 1 < n && string::byte_at(source, scan + 1) == 10) {
+                    line_end = scan;
+                    sep_len = 2;
+                    break;
+                }
+            } else if (b == 10) {
+                line_end = scan;
+                sep_len = 1;
+                break;
+            }
+            scan += 1;
+        }
+        if (line_end < 0) {
+            return false;
+        }
+        var size_end = line_end;
+        var k = pos;
+        while (k < line_end) {
+            if (string::byte_at(source, k) == 59) {
+                size_end = k;
+                break;
+            }
+            k += 1;
+        }
+        let size = parse_hex_size_text(text, pos, size_end);
+        if (size < 0) {
+            return false;
+        }
+        pos = line_end + sep_len;
+        if (size == 0) {
+            return true;
+        }
+        if (pos + size > n) {
+            return false;
+        }
+        pos = pos + size;
+        if (pos + 2 <= n && string::byte_at(source, pos) == 13 && string::byte_at(source, pos + 1) == 10) {
+            pos += 2;
+        } else if (pos < n && string::byte_at(source, pos) == 10) {
+            pos += 1;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
 /// 解码 `Transfer-Encoding: chunked` 消息体。
 pub fn decode_chunked(body: &String) -> Result<String, Error> {
     let bytes = string_to_bytes(body);

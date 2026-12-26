@@ -276,11 +276,11 @@ fn close_client(stream: Int) -> Unit {
 
 fn check_metadata() -> Unit {
     assert(expect_text(tess_http::package_name(), "package_name") == "tess.http", "package name");
-    assert(expect_text(tess_http::package_version(), "package_version").len() > 0, "package version");
+    assert(expect_text(tess_http::package_version(), "package_version") == "0.1.2", "package version");
     assert(expect_text(tess_http::package_platform(), "package_platform").contains("x64"), "package platform");
     assert(expect_int(tess_http::default_timeout_ms(), "default_timeout_ms") == 10000, "default timeout");
     assert(expect_int(tess_http::max_response_size(), "max_response_size") == 16777216, "max response size");
-    assert(expect_text(tess_http::default_user_agent(), "default_user_agent").starts_with("tess.http/"), "user agent");
+    assert(expect_text(tess_http::default_user_agent(), "default_user_agent") == "tess.http/0.1.2", "user agent");
     return;
 }
 
@@ -422,12 +422,68 @@ fn check_loopback_server_respond() -> Unit {
     return;
 }
 
+fn check_loopback_chunked() -> Unit {
+    let listener = expect_int(listen("127.0.0.1", 0), "server_listen 3");
+    let addr = expect_text(tess_http::server_local_addr(listener), "server_local_addr 3");
+    let port = port_of_addr(addr);
+    let client = expect_int(connect("127.0.0.1", port, 3000), "client_connect 3");
+    let raw_request = "POST /c HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    let sent = expect_int(send_request(client, raw_request, 3000), "client_send_request 3");
+    assert(sent == raw_request.len(), "sent chunked request");
+    let server_side = expect_int(tess_http::server_accept(listener, 3000), "server_accept 3");
+    let received = expect_text(tess_http::server_read_request(server_side, 3000), "server_read_request 3");
+    assert(rmethod(received) == "POST", "chunked request method");
+    assert(expect_text(rbody(received), "chunked request body") == "hello world", "chunked request body");
+
+    let chunked_response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    expect_unit(write_response(server_side, chunked_response, 3000), "server_write_response chunked");
+    close_stream(server_side);
+    let client_response = expect_text(tess_http::client_read_response(client, 3000), "client_read_response 3");
+    assert(expect_int(rstatus(client_response), "chunked response status") == 200, "chunked response status");
+    assert(expect_text(resp_body(client_response), "chunked response body") == "hello world", "chunked response body");
+    close_client(client);
+    close_listener(listener);
+    return;
+}
+
+fn check_loopback_large() -> Unit {
+    let listener = expect_int(listen("127.0.0.1", 0), "server_listen 4");
+    let addr = expect_text(tess_http::server_local_addr(listener), "server_local_addr 4");
+    let port = port_of_addr(addr);
+    let client = expect_int(connect("127.0.0.1", port, 3000), "client_connect 4");
+    let request = expect_text(build_get(format("http://127.0.0.1:{}/big", port), ""), "build_get 4");
+    expect_int(send_request(client, request, 3000), "client_send_request 4");
+    let server_side = expect_int(tess_http::server_accept(listener, 3000), "server_accept 4");
+    let received = expect_text(tess_http::server_read_request(server_side, 3000), "server_read_request 4");
+    assert(rpath(received) == "/big", "large request path");
+
+    var half = "";
+    var i = 0;
+    while (i < 500) {
+        half = half + "0123456789";
+        i += 1;
+    }
+    let big = format("{}{}", half, half);
+    let headers = hset("", "Content-Type", "text/plain");
+    expect_unit(respond(server_side, 200, headers, big, 3000), "server_respond big");
+    close_stream(server_side);
+    let client_response = expect_text(tess_http::client_read_response(client, 3000), "client_read_response 4");
+    let got_body = expect_text(resp_body(client_response), "big response body");
+    assert(got_body.len() == 10000, "big response length");
+    assert(got_body == big, "big response content");
+    close_client(client);
+    close_listener(listener);
+    return;
+}
+
 fn main() -> Result<Unit, Error> {
     check_metadata();
     check_protocol_exports();
     check_errors();
     check_loopback();
     check_loopback_server_respond();
+    check_loopback_chunked();
+    check_loopback_large();
     print("http plugin smoke: ok\n");
     return ok(());
 }

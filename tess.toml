@@ -1,6 +1,6 @@
 [package]
 name = "tess_http"
-version = "0.1.1"
+version = "0.1.2"
 
 [lib]
 kind = "cdylib"
@@ -97,8 +97,8 @@ server_close_listener = { symbol = "tess_http_server_close_listener" }
 plugin-mode = "static"
 
 [plugins.tess_http]
-tlb = "dist/tess.http.0.1.1.tlb"
+tlb = "dist/tess.http.0.1.2.tlb"
 
 [plugins.tess_net]
-tlb = "libs/tess.net.0.1.0.tlb"
+tlb = "libs/tess.net.0.1.1.tlb"
 export = "static"

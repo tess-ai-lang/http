@@ -1,31 +1,23 @@
 // Tess.Http 服务端辅助模块（基于 Tess.Net 流与监听器 API）
 //
-// 依赖：plugin::tess_net（libs/tess.net.0.1.0.tlb，export = "static"）。
+// 依赖：plugin::tess_net（libs/tess.net.0.1.1.tlb，export = "static"）。
 // 提供 HTTP/1.1 服务端常见操作：监听、接受连接、读取请求（头 + Content-Length/chunked 请求体）、
 // 写响应与关闭，所有接口均返回 Result 或 Unit，便于宿主编写最小 HTTP 服务。
+// 0.1.2 起读请求走 tess_net::stream_read_text_timeout 文本直通（原生缓冲接收 + UTF-8 解码），
+// 写响应走 tess_net::stream_write_all_text，插件内不再经 [UInt8] 逐字节 push 扩容链。
 
+import std::string;
 import "http.tess" as http;
 import plugin::tess_net;
 
-// ---- 内部：字节检索与请求边界 ----
+// ---- 内部：请求行/头部边界文本扫描 ----
 
-fn find_bytes(haystack: [UInt8], needle: [UInt8], from: Int) -> Int {
-    let nlen = needle.len();
-    if (nlen == 0) {
-        return from;
-    }
+fn find_crlfcrlf_in_text(buf: &String, from: Int) -> Int {
+    let source = buf.to_string();
+    let n = source.len();
     var i = from;
-    while (i + nlen <= haystack.len()) {
-        var matched = true;
-        var j = 0;
-        while (j < nlen) {
-            if (haystack[i + j] != needle[j]) {
-                matched = false;
-                break;
-            }
-            j += 1;
-        }
-        if (matched) {
+    while (i + 3 < n) {
+        if (string::byte_at(source, i) == 13 && string::byte_at(source, i + 1) == 10 && string::byte_at(source, i + 2) == 13 && string::byte_at(source, i + 3) == 10) {
             return i;
         }
         i += 1;
@@ -33,23 +25,34 @@ fn find_bytes(haystack: [UInt8], needle: [UInt8], from: Int) -> Int {
     return -1;
 }
 
-fn header_end_of(buf: [UInt8]) -> Int {
-    let crlf: [UInt8] = [13u8, 10u8, 13u8, 10u8];
-    let idx = find_bytes(buf, crlf, 0);
+fn find_lflf_in_text(buf: &String, from: Int) -> Int {
+    let source = buf.to_string();
+    let n = source.len();
+    var i = from;
+    while (i + 1 < n) {
+        if (string::byte_at(source, i) == 10 && string::byte_at(source, i + 1) == 10) {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn header_end_of_text(buf: &String) -> Int {
+    let idx = find_crlfcrlf_in_text(buf, 0);
     if (idx >= 0) {
         return idx + 4;
     }
-    let lflf: [UInt8] = [10u8, 10u8];
-    let idx2 = find_bytes(buf, lflf, 0);
+    let idx2 = find_lflf_in_text(buf, 0);
     if (idx2 >= 0) {
         return idx2 + 2;
     }
     return -1;
 }
 
-fn content_length_of_headers(header_text: String) -> Int {
-    let name = "Content-Length".to_string();
-    let value = http::header_get(&header_text, &name);
+fn content_length_of_headers(header_text: &String) -> Int {
+    let name = "Content-Length";
+    let value = http::header_get(header_text, &name);
     if (value.len() == 0) {
         return -1;
     }
@@ -66,12 +69,8 @@ fn content_length_of_headers(header_text: String) -> Int {
     }
 }
 
-fn headers_are_chunked(header_text: String) -> Bool {
-    return http::is_chunked_headers(&header_text);
-}
-
-fn chunked_complete(body_bytes: [UInt8]) -> Bool {
-    return http::chunked_bytes_complete(&body_bytes);
+fn headers_are_chunked(header_text: &String) -> Bool {
+    return http::is_chunked_headers(header_text);
 }
 
 // ---- 导出：监听与接受 ----
@@ -93,40 +92,34 @@ pub fn impl_accept(listener: Int, timeout_ms: Int) -> Result<Int, Error> {
 
 // ---- 导出：读取请求 ----
 
-/// 读取一条完整 HTTP 请求（头 + 请求体），返回原始字节。
-pub fn impl_read_request_bytes(stream: Int, timeout_ms: Int) -> Result<[UInt8], Error> {
-    var buf: [UInt8] = [];
+/// 读取一条完整 HTTP 请求（头 + 请求体），返回原始报文文本。
+pub fn impl_read_request(stream: Int, timeout_ms: Int) -> Result<String, Error> {
+    var buf = "";
     var header_end = -1;
     var content_length = -1;
     var chunked = false;
     while (true) {
-        let read_result = tess_net::stream_read_timeout(stream, 8192, timeout_ms);
+        let read_result = tess_net::stream_read_text_timeout(stream, 8192, timeout_ms);
         match (read_result) {
-            case ok(payload_handle) => {
-                let data = tess_net::payload_bytes(payload_handle)?;
-                tess_net::payload_release(payload_handle)?;
-                if (data.len() == 0) {
+            case ok(chunk) => {
+                if (chunk.len() == 0) {
                     if (buf.len() > 0) {
                         return ok(buf);
                     }
                     return err(Error::new("closed: connection closed before request received"));
                 }
-                for (b in data) {
-                    buf.push(b);
-                }
+                buf = buf + chunk;
                 if (header_end < 0) {
-                    header_end = header_end_of(buf);
+                    header_end = header_end_of_text(&buf);
                     if (header_end > 0) {
-                        let head_bytes = buf.slice(0, header_end);
-                        let head_text = http::bytes_to_string(&head_bytes);
-                        content_length = content_length_of_headers(head_text);
-                        chunked = headers_are_chunked(head_text);
+                        let head_text = string::byte_slice(buf, 0, header_end);
+                        content_length = content_length_of_headers(&head_text);
+                        chunked = headers_are_chunked(&head_text);
                     }
                 }
                 if (header_end > 0) {
                     if (chunked) {
-                        let body_bytes = buf.slice(header_end, buf.len());
-                        if (chunked_complete(body_bytes)) {
+                        if (http::chunked_text_complete(&buf, header_end)) {
                             return ok(buf);
                         }
                     } else if (content_length > 0) {
@@ -149,18 +142,11 @@ pub fn impl_read_request_bytes(stream: Int, timeout_ms: Int) -> Result<[UInt8], 
     return ok(buf);
 }
 
-/// 读取一条完整 HTTP 请求并解码为字符串。
-pub fn impl_read_request(stream: Int, timeout_ms: Int) -> Result<String, Error> {
-    let bytes = impl_read_request_bytes(stream, timeout_ms)?;
-    return ok(http::bytes_to_string(&bytes));
-}
-
 // ---- 导出：写响应与关闭 ----
 
-/// 发送完整响应报文文本。
+/// 发送完整响应报文文本（写路径不校验 `timeout_ms`：tess_net 文本直通写导出无超时参数）。
 pub fn impl_write_response(stream: Int, response: &String, timeout_ms: Int) -> Result<Unit, Error> {
-    let bytes = http::string_to_bytes(response);
-    let wr = tess_net::stream_write_all_timeout(stream, &bytes, timeout_ms);
+    let wr = tess_net::stream_write_all_text(stream, response);
     match (wr) {
         case ok(_) => {
             return ok(());

@@ -392,3 +392,25 @@ test "chunked byte helpers regression" {
     assert(big_decoded.len() == 400, "big chunk decode length");
     assert(big_decoded.starts_with("aaaa"), "big chunk content");
 }
+
+test "chunked text completeness regression" {
+    let raw = "POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\n\r\n";
+    let head_end = 48;
+    assert(http::chunked_text_complete(&raw, head_end), "complete chunked text");
+    let partial = "POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
+    assert(!http::chunked_text_complete(&partial, head_end), "incomplete chunked text");
+    let bad_size = "POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n";
+    assert(!http::chunked_text_complete(&bad_size, head_end), "invalid chunk size text");
+    let missing_term = "POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n";
+    assert(!http::chunked_text_complete(&missing_term, head_end), "missing chunk terminator text");
+    let lf_only = "POST /c HTTP/1.1\nTransfer-Encoding: chunked\n\n2\nok\n0\n\n";
+    let lf_head_end = 45;
+    assert(http::chunked_text_complete(&lf_only, lf_head_end), "LF-only chunked text");
+    let start = 0;
+    let body_only = "3\r\nabc\r\n0\r\n\r\n";
+    assert(http::chunked_text_complete(&body_only, start), "chunked text from zero");
+    let zero_only = "0\r\n\r\n";
+    assert(http::chunked_text_complete(&zero_only, start), "zero chunk text");
+    let empty = "";
+    assert(!http::chunked_text_complete(&empty, start), "empty chunked text");
+}
