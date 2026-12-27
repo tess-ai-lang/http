@@ -49,7 +49,7 @@ pub fn package_name() -> String {
 
 /// 组件包版本（本文件内直接维护）。
 pub fn package_version() -> String {
-    return "0.1.2";
+    return "0.1.3";
 }
 
 /// 组件包目标平台（本文件内直接维护）。
@@ -69,7 +69,7 @@ pub fn max_response_size() -> Int {
 
 /// 默认 User-Agent 值。
 pub fn default_user_agent() -> String {
-    return "tess.http/0.1.2";
+    return "tess.http/0.1.3";
 }
 
 // ---- 导出：错误判定 ----
@@ -483,4 +483,28 @@ pub fn server_close_stream(stream: Int) -> Unit {
 pub fn server_close_listener(listener: Int) -> Unit {
     server::impl_close_listener(listener);
     return;
+}
+
+// ---- 导出：原生缓冲与零 String 读 ----
+
+/// 分配零初始化的原生缓冲，返回地址；`size <= 0` 或分配失败返回 0。
+/// 调用方负责调用 `buffer_free` 释放；配合 `server_read_request_into` / `client_read_response_into` 使用。
+pub fn buffer_alloc(size: Int) -> Int {
+    return server::impl_buffer_alloc(size);
+}
+
+/// 释放 `buffer_alloc` 分配的原生缓冲（地址为 0 时无操作）。
+pub fn buffer_free(ptr: Int) -> Unit {
+    server::impl_buffer_free(ptr);
+    return;
+}
+
+/// 读取一条完整 HTTP 请求并写入调用方原生缓冲（零 String 路径），返回写入字节数。
+pub fn server_read_request_into(stream: Int, timeout_ms: Int, dst: Int, dst_cap: Int) -> Result<Int, Error> {
+    return server::impl_read_request_into(stream, timeout_ms, dst, dst_cap);
+}
+
+/// 读取完整 HTTP 响应并写入调用方原生缓冲（零 String 路径），返回写入字节数。
+pub fn client_read_response_into(stream: Int, timeout_ms: Int, dst: Int, dst_cap: Int) -> Result<Int, Error> {
+    return client::impl_read_response_into(stream, timeout_ms, dst, dst_cap);
 }

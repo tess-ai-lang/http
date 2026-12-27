@@ -414,3 +414,62 @@ test "chunked text completeness regression" {
     let empty = "";
     assert(!http::chunked_text_complete(&empty, start), "empty chunked text");
 }
+
+test "range header helpers and body parsing regression" {
+    let raw = "POST /echo?x=1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nX-Test: value\r\n\r\nhelloEXTRA";
+    let full = raw.len();
+    let cl = "Content-Length";
+    assert(http::header_get_in_range(&raw, 0, full, &cl) == "5", "range content-length value");
+    assert(http::content_length_in_range(&raw, 0, full) == 5, "range content-length int");
+    let te = "Transfer-Encoding";
+    assert(http::header_get_in_range(&raw, 0, full, &te) == "chunked", "range transfer-encoding value");
+    assert(http::is_chunked_headers_in_range(&raw, 0, full), "range chunked flag");
+    let xt = "x-test";
+    assert(http::header_get_in_range(&raw, 0, full, &xt) == "value", "range header case-insensitive");
+    let missing = "X-Missing";
+    assert(http::header_get_in_range(&raw, 0, full, &missing) == "", "range missing header");
+
+    // 仅在头范围内扫描：不匹配正文中的同名文本
+    let header_end = http::header_get_in_range(&raw, 0, 30, &cl);
+    assert(header_end == "", "range header bounded by end");
+
+    let no_sep = "GET / HTTP/1.1\r\nHost: x\r\n";
+    let other = "X-Other";
+    assert(http::content_length_in_range(&no_sep, 0, no_sep.len()) == -1, "range missing content-length");
+    let neg = "POST / HTTP/1.1\r\nContent-Length: -3\r\n\r\n";
+    assert(http::content_length_in_range(&neg, 0, neg.len()) == -1, "range negative content-length");
+    let bad = "POST / HTTP/1.1\r\nContent-Length: 12x\r\n\r\n";
+    assert(http::content_length_in_range(&bad, 0, bad.len()) == -1, "range invalid content-length");
+    let plus = "POST / HTTP/1.1\r\nContent-Length: +7\r\n\r\n";
+    assert(http::content_length_in_range(&plus, 0, plus.len()) == 7, "range plus content-length");
+
+    let headers_block = "Host: example.com\r\nContent-Length: 5\r\n";
+    assert(http::header_get_in_range(&headers_block, 0, headers_block.len(), &cl) == "5", "range header on snippet");
+    let lt = "x";
+    let no_match = http::is_chunked_headers_in_range(&no_sep, 0, no_sep.len());
+    assert(!no_match, "range chunked false without header");
+
+    let req = "POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhelloEXTRA";
+    assert(ok_text(http::request_body(&req), "body length slice") == "hello", "request body content-length slice");
+    let req_nolen = "POST /p HTTP/1.1\r\nHost: h\r\n\r\nall-body";
+    assert(ok_text(http::request_body(&req_nolen), "body without length") == "all-body", "request body without content-length");
+    let req_chunked = "POST /p HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    assert(ok_text(http::request_body(&req_chunked), "chunked request body") == "hello", "request body chunked decode");
+    let req_nosep = "GET /p HTTP/1.1\r\nHost: h";
+    assert(ok_text(http::request_body(&req_nosep), "body no separator") == "", "request body without separator");
+    let hdrs = http::request_headers(&req);
+    assert(hdrs == "Host: h\r\nContent-Length: 5", "request headers block");
+    let lf_req = "GET /lf HTTP/1.1\nHost: h\n\nbody";
+    assert(http::request_headers(&lf_req) == "Host: h", "request headers LF-only");
+    assert(ok_text(http::request_body(&lf_req), "lf request body") == "body", "request body LF-only");
+
+    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-A: 1\r\n\r\nbodyEXTRA";
+    assert(ok_text(http::response_body(&resp), "response body slice") == "body", "response body content-length slice");
+    let resp_chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\n\r\n";
+    assert(ok_text(http::response_body(&resp_chunked), "chunked response body") == "Wiki", "response body chunked decode");
+    assert(http::response_headers(&resp) == "Content-Length: 4\r\nX-A: 1", "response headers block");
+    let resp_nolen = "HTTP/1.1 200 OK\r\nX-A: 1\r\n\r\nall";
+    assert(ok_text(http::response_body(&resp_nolen), "response body no length") == "all", "response body without content-length");
+    let unused = http::header_get(&headers_block, &cl);
+    assert(unused == "5", "header_get unchanged");
+}

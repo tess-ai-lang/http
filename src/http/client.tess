@@ -1,12 +1,13 @@
 // Tess.Http 客户端模块（基于 Tess.Net 流 API）
 //
-// 依赖：plugin::tess_net（libs/tess.net.0.1.1.tlb，export = "static"）。
+// 依赖：plugin::tess_net（libs/tess.net.0.1.2.tlb，export = "static"）。
 // 提供 HTTP/1.1 明文客户端：
 // - 低层：impl_connect / impl_send_request / impl_read_response / impl_close；
 // - 单次请求：impl_request / impl_request_url；
 // - 便捷函数：impl_get / impl_post / impl_put / impl_patch / impl_delete / impl_head。
-// 0.1.2 起读响应走 tess_net::stream_read_text_timeout 文本直通（原生缓冲接收 + UTF-8 解码），
-// 发送/写请求走 tess_net::stream_write_all_text，插件内不再经 [UInt8] 逐字节 push 扩容链。
+// 0.1.2 起发送/写请求走 tess_net::stream_write_all_text，插件内不再经 [UInt8] 逐字节 push 扩容链。
+// 0.1.3 起读响应单出口/首块直赋、头部按范围扫描不做头块切片，并新增零 String 原生缓冲读导出
+// impl_read_response_into（tess_net::stream_read_text_into 写入调用方原生缓冲，unsafe 字节扫描）。
 // 不支持 TLS：https 与其它非 http 协议返回 unsupported scheme 错误。
 
 import std::string;
@@ -53,27 +54,20 @@ fn header_end_of_text(buf: &String) -> Int {
     return -1;
 }
 
-fn content_length_of_headers(header_text: &String) -> Int {
-    let name = "Content-Length";
-    let value = http::header_get(header_text, &name);
-    if (value.len() == 0) {
-        return -1;
+fn text_has_prefix(text: &String, prefix: &String) -> Bool {
+    let body = text.to_string();
+    let pat = prefix.to_string();
+    if (body.len() < pat.len()) {
+        return false;
     }
-    match (value.parse_int()) {
-        case some(v) => {
-            if (v < 0) {
-                return -1;
-            }
-            return v;
+    var i = 0;
+    while (i < pat.len()) {
+        if (string::byte_at(body, i) != string::byte_at(pat, i)) {
+            return false;
         }
-        case none => {
-            return -1;
-        }
+        i += 1;
     }
-}
-
-fn headers_are_chunked(header_text: &String) -> Bool {
-    return http::is_chunked_headers(header_text);
+    return true;
 }
 
 // ---- 导出：低层客户端 ----
@@ -100,48 +94,132 @@ pub fn impl_send_request(stream: Int, request_text: &String, timeout_ms: Int) ->
 }
 
 /// 读取完整响应（按 Content-Length / chunked / 连接关闭边界），返回响应文本。
+/// 单出口循环、首块直接赋值，头部元数据按范围扫描（不切片整块头文本）。
 pub fn impl_read_response(stream: Int, timeout_ms: Int) -> Result<String, Error> {
     var buf = "";
     var header_end = -1;
     var content_length = -1;
     var chunked = false;
-    while (true) {
+    var done = false;
+    var status = 0;
+    var err_msg = "";
+    while (!done) {
         let read_result = tess_net::stream_read_text_timeout(stream, 8192, timeout_ms);
         match (read_result) {
             case ok(chunk) => {
                 if (chunk.len() == 0) {
-                    return ok(buf);
-                }
-                buf = buf + chunk;
-                if (header_end < 0) {
-                    header_end = header_end_of_text(&buf);
-                    if (header_end > 0) {
-                        let head_text = string::byte_slice(buf, 0, header_end);
-                        content_length = content_length_of_headers(&head_text);
-                        chunked = headers_are_chunked(&head_text);
+                    done = true;
+                } else {
+                    if (buf.len() == 0) {
+                        buf = chunk;
+                    } else {
+                        buf = buf + chunk;
                     }
-                }
-                if (header_end > 0) {
-                    if (chunked) {
-                        if (http::chunked_text_complete(&buf, header_end)) {
-                            return ok(buf);
+                    if (header_end < 0) {
+                        header_end = header_end_of_text(&buf);
+                        if (header_end > 0) {
+                            content_length = http::content_length_in_range(&buf, 0, header_end);
+                            chunked = http::is_chunked_headers_in_range(&buf, 0, header_end);
                         }
-                    } else if (content_length >= 0) {
-                        if (buf.len() >= header_end + content_length) {
-                            return ok(buf);
+                    }
+                    if (header_end > 0) {
+                        if (chunked) {
+                            if (http::chunked_text_complete(&buf, header_end)) {
+                                done = true;
+                            }
+                        } else if (content_length >= 0) {
+                            if (buf.len() >= header_end + content_length) {
+                                done = true;
+                            }
                         }
                     }
                 }
             }
             case err(e) => {
-                if (buf.len() > 0) {
-                    return ok(buf);
+                if (buf.len() == 0) {
+                    status = 2;
+                    err_msg = e.message;
                 }
-                return err(e);
+                done = true;
             }
         }
     }
+    if (status == 2) {
+        return err(Error::new(err_msg));
+    }
     return ok(buf);
+}
+
+/// 读取完整响应并写入调用方原生缓冲（零 String 路径），返回写入字节数。
+/// 解码后的 UTF-8 文本直接写入 `dst`（可写 Int 地址，容量 `dst_cap` 字节；单次读取 8192
+/// 字节，非法字节最坏三倍扩张，建议预留至少 24576 字节余量）；容量不足时返回
+/// `invalid argument: dst_cap ...` 错误而非部分结果。对端关闭时返回已写入字节数（可为 0）。
+pub fn impl_read_response_into(stream: Int, timeout_ms: Int, dst: Int, dst_cap: Int) -> Result<Int, Error> {
+    if (dst == 0) {
+        return err(Error::new("invalid argument: dst must not be zero"));
+    }
+    if (dst_cap <= 0) {
+        return err(Error::new("invalid argument: dst_cap must be positive"));
+    }
+    let cap_prefix = "invalid argument: dst_cap";
+    var used = 0;
+    var header_end = -1;
+    var content_length = -1;
+    var chunked = false;
+    var done = false;
+    var status = 0;
+    var err_msg = "";
+    while (!done) {
+        let remaining = dst_cap - used;
+        if (remaining <= 0) {
+            status = 2;
+            err_msg = "invalid argument: dst_cap is too small for decoded text";
+            done = true;
+        } else {
+            let read_result = tess_net::stream_read_text_into(stream, 8192, timeout_ms, dst + used, remaining);
+            match (read_result) {
+                case ok(n) => {
+                    if (n == 0) {
+                        done = true;
+                    } else {
+                        used += n;
+                        if (header_end < 0) {
+                            header_end = http::native_header_end(dst, used);
+                            if (header_end > 0) {
+                                content_length = http::native_content_length(dst, 0, header_end);
+                                chunked = http::native_is_chunked(dst, 0, header_end);
+                            }
+                        }
+                        if (header_end > 0) {
+                            if (chunked) {
+                                if (http::native_chunked_complete(dst, used, header_end)) {
+                                    done = true;
+                                }
+                            } else if (content_length >= 0) {
+                                if (used >= header_end + content_length) {
+                                    done = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                case err(e) => {
+                    let msg = e.message;
+                    if (used > 0 && !text_has_prefix(&msg, &cap_prefix)) {
+                        done = true;
+                    } else {
+                        status = 2;
+                        err_msg = msg;
+                        done = true;
+                    }
+                }
+            }
+        }
+    }
+    if (status == 2) {
+        return err(Error::new(err_msg));
+    }
+    return ok(used);
 }
 
 /// 关闭客户端流（幂等）。

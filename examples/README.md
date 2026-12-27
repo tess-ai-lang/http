@@ -20,24 +20,24 @@ examples/
   build.ps1           构建脚本：校验清单引用的 .tlb 后编译为独立可执行文件
   src/main.tess       单入口示例宿主（子命令切换）
   README.md           本说明
-  libs/tess.http.0.1.2.tlb 插件专用库（按宿主平台构建；已随仓库跟踪，可重新生成更新）
+  libs/tess.http.0.1.3.tlb 插件专用库（按宿主平台构建；已随仓库跟踪，可重新生成更新）
   dist/               构建产物目录（不纳入 Git）
 ```
 
 ## 准备 `.tlb`
 
-`tess.toml` 中 `[plugins.tess_http]` 引用同目录 `libs/` 下的 `tess.http.0.1.2.tlb`（tessc 要求 `tlb` 路径相对清单目录且不得含 `..`）。
+`tess.toml` 中 `[plugins.tess_http]` 引用同目录 `libs/` 下的 `tess.http.0.1.3.tlb`（tessc 要求 `tlb` 路径相对清单目录且不得含 `..`）。
 在仓库根目录执行打包脚本，将产物输出到 `examples/libs/`：
 
 ```powershell
-# Windows 宿主（win-x64 后端，默认读取 libs/tess.net.0.1.1.tlb）
+# Windows 宿主（win-x64 后端，默认读取 libs/tess.net.0.1.2.tlb）
 powershell -File build.ps1 -OutputDir examples/libs
 
 # POSIX 宿主（需先构建 posix 版 net tlb 并通过 -NetTlb 传入）
-pwsh -File build.ps1 -Platform posix -NetTlb ../net/dist/tess.net.0.1.1.tlb -OutputDir examples/libs
+pwsh -File build.ps1 -Platform posix -NetTlb ../net/dist/tess.net.0.1.2.tlb -OutputDir examples/libs
 ```
 
-> 也可以直接把仓库根目录 `dist/tess.http.0.1.2.tlb` 复制到 `examples/libs/`（须与宿主平台一致）。
+> 也可以直接把仓库根目录 `dist/tess.http.0.1.3.tlb` 复制到 `examples/libs/`（须与宿主平台一致）。
 
 ## 构建可执行文件
 
@@ -51,7 +51,7 @@ powershell -File examples/build.ps1 -OutputDir dist
 
 失败即报错：`tessc` 缺失、清单/源码/`.tlb` 缺失、构建非零退出或未产出可执行文件均直接退出。
 
-> 工具链说明（tessc 0.6.16）：宿主消费带依赖插件的依赖物化已可用，`tessc build --plugin-mode=static` 静态构建会自动打包 `tess_http` 与 `tess_net`，无需额外声明 `tess_net`。
+> 工具链说明（tessc 0.6.18）：宿主消费带依赖插件的依赖物化已可用，`tessc build --plugin-mode=static` 静态构建会自动打包 `tess_http` 与 `tess_net`，无需额外声明 `tess_net`。
 
 ## 运行示例
 

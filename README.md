@@ -12,6 +12,31 @@
 - **统一错误处理**：错误消息带类别前缀（`invalid argument:` / `protocol error:` / `unsupported scheme:` / `timeout:` 等），提供 `is_timeout` 等判定函数
 - **协议边界**：仅支持 HTTP/1.1 明文；`https` 返回 `unsupported scheme: https (TLS not supported)`
 
+## 内存与释放优化（0.1.3）
+
+- 报告 `tailor-server/output/memory/memory-leak-report-root-path-0.1.2-recheck.md` 复测指出：0.1.2 插件镜像内的 String 分配未可靠回收（跨插件返回/内部切片/拼接约 1×长度残留），叠加 net 文本解码逐字符拼接与 HTTP 读路径整包重赋值、头块切片、提前 return。本插件 0.1.3 依赖 Tess.Net 0.1.2（`libs/tess.net.0.1.2.tlb`，含 `buffer_to_string` 分组化、`plugin_read_text` 单出口与零 String 文本读导出），并完成插件侧继续优化：
+  - **读循环单出口**：`server_read_request` / `client_read_response` 改为状态变量单出口循环，首块直接赋值（取消 `"" + chunk` 复制），消除提前 return 对 String 释放的干扰；
+  - **头部范围扫描**：新增 `http::header_get_in_range` / `http::content_length_in_range` / `http::is_chunked_headers_in_range`，读循环与 `request_body`/`response_body` 直接在报文文本范围内解析头字段，不再切片整块头文本 `head_text`；`header_block_of` 改为偏移单次 `byte_slice`；
+  - **零 String 原生缓冲读导出（新增 4 个导出，共 87 个）**：
+    - `buffer_alloc(size) -> Int` / `buffer_free(ptr) -> Unit`：分配/释放调用方原生缓冲（经 `tess_net::buffer_alloc` / `buffer_free`，`size <= 0` 或失败返回 0）；
+    - `server_read_request_into(stream, timeout_ms, dst, dst_cap) -> Result<Int, Error>`：用 `tess_net::stream_read_text_into` 将解码后的请求文本直接写入调用方原生缓冲并返回字节数，头部边界 / Content-Length / chunked 完整性用 unsafe `load_u8` 直接扫描（`http::native_header_end` / `native_content_length` / `native_is_chunked` / `native_chunked_complete`），全程不构造 String；
+    - `client_read_response_into(stream, timeout_ms, dst, dst_cap) -> Result<Int, Error>`：客户端响应零 String 读入调用方原生缓冲；
+  - **依赖与工具链**：静态合并的 `tess_net` 依赖 0.1.1 → 0.1.2；建议宿主使用 tessc 0.6.18+ 构建（含 String 返回所有权归一与提前 return 重赋值释放修复）。
+- 零 String 读导出约定：`dst` 为可写原生缓冲地址，`dst_cap` 为其容量（字节）；单次读取最多 8192 字节并按 UTF-8 有损解码（非法字节替换为 U+FFFD，最坏三倍扩张，建议预留至少 24576 字节余量）。容量不足返回 `invalid argument: dst_cap ...` 错误而非部分结果；对端关闭/读错误前已有数据时返回已写入字节数（客户端对端直接关闭返回 0）。宿主可自行把原生缓冲字节解码为 String（宿主侧 MIR 会回收临时 String）：
+
+```tess
+let cap = 8192 * 3;
+let buf = tess_http::buffer_alloc(cap)?;
+let n = tess_http::server_read_request_into(stream, 30000, buf, cap)?;
+// 宿主读取 buf 的 n 个字节拼装 String（如 unsafe { load_u8(buf + i) } + format 分块）
+match (tess_http::buffer_free(buf)) {
+    case ok(_) => {}
+    case err(_) => {}
+}
+```
+
+- 既有导出签名与返回语义保持不变；`request_body` / `response_body` 对 chunked 与 Content-Length 的处理语义不变。
+
 ## 内存与释放优化（0.1.2）
 
 - 报告 `tailor-server/output/memory/memory-leak-report-root-path.md` 指出：插件内把接收字节逐字节 `push` 进 `[UInt8]` 会按数组容量 2 的幂翻档遗留旧缓冲（512/1024/2048/4096 档单次跳增 12~51 KB）；同时导出层每次调用的参数复制与固定桥接残留也会放大泄漏。本插件 0.1.2 依赖 Tess.Net 0.1.1（`libs/tess.net.0.1.1.tlb`）完成插件侧释放优化：
@@ -36,7 +61,7 @@
 
 `client.tess` / `server.tess` 通过 `import plugin::tess_net;` 依赖 Tess.Net 插件，根 `tess.toml` 以 `[plugins.tess_net]`（`export = "static"`）声明依赖，`build.ps1` 在构建时：
 
-1. 读取 `tess.net` `.tlb`（默认 `libs/tess.net.0.1.1.tlb`）；
+1. 读取 `tess.net` `.tlb`（默认 `libs/tess.net.0.1.2.tlb`）；
 2. 将其复制到临时暂存目录 `libs/`，并写入仅含 `[plugins.tess_net]` 的暂存清单；
 3. 执行 `tessc build --plugin-mode=dynamic`，由 tessc 将 net 源码以 `export = "static"` 合并进 HTTP 插件（归档内 `src/deps/tess_net/`）；
 4. 产出**自包含**的 `tess.http.<version>.tlb`——宿主只需声明 `tess_http`，无需再声明 `tess_net`。
@@ -48,7 +73,7 @@ net 的 win / posix `.tlb` 归档内统一含 `src/win.tess` 入口，HTTP 源�
 ```text
 VERSION                       版本号（以 tess.toml 与 src/http/tess.http.tess 为准）
 tess.toml                     仓库根 L2 插件清单（[package]/[lib]/[lib.exports]/[build]/[plugins.tess_http]/[plugins.tess_net]）
-libs/tess.net.0.1.1.tlb       Tess.Net 插件库依赖（[plugins.tess_net] 静态合并来源）
+libs/tess.net.0.1.2.tlb       Tess.Net 插件库依赖（[plugins.tess_net] 静态合并来源）
 build.ps1                     打包脚本：暂存源码与 net .tlb → tessc build 产出 dist/tess.http.<version>.tlb（逐步打印原始命令）
 src/http/
   tess.http.tess              插件根模块与扁平导出层（[lib] root 与 .tlb 入口，含版本/平台字面量）
@@ -56,7 +81,7 @@ src/http/
   client.tess                 客户端（连接/发送/读取/单次请求/便捷函数）
   server.tess                 服务端辅助（监听/接受/读请求/写响应/关闭）
 dist/
-  tess.http.0.1.2.tlb         插件专用库（不纳入 Git）
+  tess.http.0.1.3.tlb         插件专用库（不纳入 Git）
 tests/
   http_protocol_test.tess     纯协议层单元测试（tessc test，直接导入源码）
   http_plugin_smoke.tess      插件导出层冒烟校验程序（tessc run）
@@ -65,7 +90,7 @@ examples/
   build.ps1                   示例构建脚本
   src/main.tess               单入口示例宿主（url-encode / url-decode / parse-url / status / get / serve / demo）
   README.md                   示例运行说明
-  libs/tess.http.0.1.2.tlb    插件专用库副本（build.ps1 -OutputDir examples/libs 产出，随仓库跟踪）
+  libs/tess.http.0.1.3.tlb    插件专用库副本（build.ps1 -OutputDir examples/libs 产出，随仓库跟踪）
 ```
 
 ## 构建 `.tlb`
@@ -83,13 +108,13 @@ powershell -File build.ps1
 | `-SourceDir` | `src/http` | HTTP 插件源码目录 |
 | `-OutputDir` | `dist` | 产物输出目录（相对仓库根） |
 | `-Platform` | 宿主平台 | `win`（win-x64）或 `posix`（posix-x64）；需提供对应目标的 net `.tlb` |
-| `-NetTlb` | `libs/tess.net.0.1.1.tlb` | 作为 `[plugins.tess_net]` 静态依赖的 `tess.net` `.tlb` 路径 |
+| `-NetTlb` | `libs/tess.net.0.1.2.tlb` | 作为 `[plugins.tess_net]` 静态依赖的 `tess.net` `.tlb` 路径 |
 
 POSIX 目标需先构建 posix 版 net `.tlb`，再通过 `-NetTlb` 指定给 HTTP 插件构建：
 
 ```powershell
 pwsh -File ../net/deploy/build.ps1 -Platform posix -OutputDir dist
-pwsh -File build.ps1 -Platform posix -NetTlb ../net/dist/tess.net.0.1.1.tlb
+pwsh -File build.ps1 -Platform posix -NetTlb ../net/dist/tess.net.0.1.2.tlb
 ```
 
 产物：`dist/tess.http.<version>.tlb`，归档内 `tlb.json` 的 `alias = "tess_http"`、`target` 与所选平台一致，`deps` 含静态合并的 `tess_net`。
@@ -107,7 +132,7 @@ version = "0.1.0"
 plugin-mode = "static"
 
 [plugins.tess_http]
-tlb = "tess.http.0.1.2.tlb"   # 相对清单目录，不得含 ..
+tlb = "tess.http.0.1.3.tlb"   # 相对清单目录，不得含 ..
 ```
 
 宿主源码：
@@ -145,7 +170,7 @@ examples\dist\tess_http_examples.exe demo
 
 示例子命令：`url-encode <text>`、`url-decode <text>`、`parse-url <url>`、`status <code>`、`get <url> [timeout_ms]`、`serve [port]`、`demo`。
 
-> 工具链说明（tessc 0.6.16）：宿主消费带依赖插件的依赖物化已可用；`examples/tess.toml` 仅声明 `tess_http` 时，`examples/build.ps1` 的静态构建已验证可直接成功（自动打包 `tess_http` 与 `tess_net`）。
+> 工具链说明（tessc 0.6.18）：宿主消费带依赖插件的依赖物化已可用；`examples/tess.toml` 仅声明 `tess_http` 时，`examples/build.ps1` 的静态构建已验证可直接成功（自动打包 `tess_http` 与 `tess_net`）。
 
 ## 插件导出 API（`plugin::tess_http`）
 
@@ -157,7 +182,7 @@ examples\dist\tess_http_examples.exe demo
 | --- | --- | --- |
 | `package_name()` / `package_version()` / `package_platform()` | `String` | 包名 `tess.http`、版本、目标平台（`win-x64`/`posix-x64`） |
 | `default_timeout_ms()` / `max_response_size()` | `Int` | 默认超时 10000、响应缓冲上限 16777216 |
-| `default_user_agent()` | `String` | `tess.http/0.1.2` |
+| `default_user_agent()` | `String` | `tess.http/0.1.3` |
 | `is_error_kind(message, kind)` | `Bool` | 错误消息是否属于指定类别前缀 |
 | `is_timeout` / `is_invalid_argument` / `is_protocol_error` / `is_unsupported_scheme` / `is_closed` / `is_connection_refused` | `Bool` | 常用错误类别判定 |
 
@@ -219,6 +244,7 @@ examples\dist\tess_http_examples.exe demo
 | `client_connect(host, port, timeout_ms)` | `Result<Int, Error>` | 连接（返回流句柄） |
 | `client_send_request(stream, request, timeout_ms)` | `Result<Int, Error>` | 发送完整请求，返回发送字节数 |
 | `client_read_response(stream, timeout_ms)` | `Result<String, Error>` | 读取完整响应文本（Content-Length / chunked / 关闭边界） |
+| `client_read_response_into(stream, timeout_ms, dst, dst_cap)` | `Result<Int, Error>` | 零 String 原生缓冲版响应读取（见「内存与释放优化（0.1.3）」） |
 | `client_close(stream)` | `Unit` | 关闭流 |
 | `request(host, port, request, timeout_ms)` | `Result<String, Error>` | 连接→发送→读取→关闭，返回响应文本 |
 | `request_url(method, url, headers, body, timeout_ms)` | `Result<String, Error>` | 解析 URL 并发送（仅 `http`） |
@@ -238,8 +264,11 @@ examples\dist\tess_http_examples.exe demo
 | `server_respond(stream, status, headers, body, timeout_ms)` | `Result<Unit, Error>` | 构建并发送响应 |
 | `server_respond_text(stream, status, body, timeout_ms)` | `Result<Unit, Error>` | 构建并发送文本响应 |
 | `server_close_stream(stream)` / `server_close_listener(listener)` | `Unit` | 关闭流 / 监听器 |
+| `buffer_alloc(size)` / `buffer_free(ptr)` | `Int` / `Unit` | 分配 / 释放调用方原生缓冲（零 String 读导出配套） |
+| `server_read_request_into(stream, timeout_ms, dst, dst_cap)` | `Result<Int, Error>` | 读取完整请求写入调用方原生缓冲（零 String 路径），返回字节数 |
+| `client_read_response_into(stream, timeout_ms, dst, dst_cap)` | `Result<Int, Error>` | 读取完整响应写入调用方原生缓冲（零 String 路径），返回字节数 |
 
 ## 平台说明
 
-- Windows 后端已在 Windows 11 x64（tessc 0.6.16）完成构建、协议单测、插件冒烟、示例端到端验证与内存探针验证。
+- Windows 后端已在 Windows 11 x64（tessc 0.6.18）完成构建、协议单测、插件冒烟与示例端到端验证。
 - POSIX 目标可复用同一份 HTTP 源码，仅需提供 posix 版 `tess.net` `.tlb`；当前仓库未在 Linux 宿主实机运行验证。

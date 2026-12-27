@@ -912,13 +912,30 @@ pub fn method_is_valid(method: &String) -> Bool {
 
 // ---- 导出：头部读写 ----
 
-fn header_get_value(headers: String, name: String) -> String {
-    let body = headers.to_string();
+fn line_end_bounded(text: &String, from: Int, limit: Int) -> Int {
+    let body = text.to_string();
     let n = body.len();
-    let name_span = span_trimmed(&name, 0, name.len());
-    var pos = 0;
-    while (pos <= n) {
-        let lf = line_end_from(&body, pos);
+    var end = limit;
+    if (end > n) {
+        end = n;
+    }
+    var i = from;
+    while (i < end && string::byte_at(body, i) != 10) {
+        i += 1;
+    }
+    return i;
+}
+
+fn header_get_value_in_range(text: &String, start: Int, end: Int, name: &String) -> String {
+    let body = text.to_string();
+    var limit = end;
+    if (limit > body.len()) {
+        limit = body.len();
+    }
+    let name_span = span_trimmed(name, 0, name.len());
+    var pos = start;
+    while (pos < limit) {
+        let lf = line_end_bounded(&body, pos, limit);
         let line_span = span_trimmed(&body, pos, lf);
         pos = lf + 1;
         if (line_span.start >= line_span.end) {
@@ -932,12 +949,47 @@ fn header_get_value(headers: String, name: String) -> String {
             continue;
         }
         let key_span = span_trimmed(&body, line_span.start, colon);
-        if (range_equal_ci(&body, key_span.start, key_span.end, &name, name_span.start, name_span.end)) {
+        if (range_equal_ci(&body, key_span.start, key_span.end, name, name_span.start, name_span.end)) {
             let value_span = span_trimmed(&body, colon + 1, line_span.end);
             return string::byte_slice(body, value_span.start, value_span.end);
         }
     }
     return "";
+}
+
+fn header_value_contains_ci_in_range(text: &String, start: Int, end: Int, name: &String, needle: &String) -> Bool {
+    let body = text.to_string();
+    var limit = end;
+    if (limit > body.len()) {
+        limit = body.len();
+    }
+    let name_span = span_trimmed(name, 0, name.len());
+    var pos = start;
+    while (pos < limit) {
+        let lf = line_end_bounded(&body, pos, limit);
+        let line_span = span_trimmed(&body, pos, lf);
+        pos = lf + 1;
+        if (line_span.start >= line_span.end) {
+            continue;
+        }
+        var colon = line_span.start;
+        while (colon < line_span.end && string::byte_at(body, colon) != 58) {
+            colon += 1;
+        }
+        if (colon <= line_span.start || colon >= line_span.end) {
+            continue;
+        }
+        let key_span = span_trimmed(&body, line_span.start, colon);
+        if (range_equal_ci(&body, key_span.start, key_span.end, name, name_span.start, name_span.end)) {
+            let value_span = span_trimmed(&body, colon + 1, line_span.end);
+            return range_contains_ci(&body, value_span.start, value_span.end, needle);
+        }
+    }
+    return false;
+}
+
+fn header_get_value(headers: String, name: String) -> String {
+    return header_get_value_in_range(&headers, 0, headers.len(), &name);
 }
 
 fn header_has_value(headers: String, name: String) -> Bool {
@@ -1062,6 +1114,11 @@ pub fn header_get(headers: &String, name: &String) -> String {
     return header_get_value(headers.to_string(), name.to_string());
 }
 
+/// 读取指定范围（`[start, end)`）文本中某头的值（不切片整块头文本；语义同 `header_get`）。
+pub fn header_get_in_range(text: &String, start: Int, end: Int, name: &String) -> String {
+    return header_get_value_in_range(text, start, end, name);
+}
+
 /// 头部块中是否存在指定头。
 pub fn header_has(headers: &String, name: &String) -> Bool {
     return header_has_value(headers.to_string(), name.to_string());
@@ -1079,21 +1136,52 @@ pub fn header_remove(headers: &String, name: &String) -> String {
 
 // ---- 内部：消息头块与消息体定位 ----
 
-fn header_block_of(message: String) -> String {
-    let lf = string::byte_find(message, "\n");
+fn find_text_from(text: &String, from: Int, needle: &String) -> Int {
+    let body = text.to_string();
+    let pat = needle.to_string();
+    let n = body.len();
+    let m = pat.len();
+    if (m == 0) {
+        return from;
+    }
+    var i = from;
+    while (i + m <= n) {
+        var j = 0;
+        var matched = true;
+        while (j < m) {
+            if (string::byte_at(body, i + j) != string::byte_at(pat, j)) {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if (matched) {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn header_block_of(message: &String) -> String {
+    let text = message.to_string();
+    let n = text.len();
+    let lf = string::byte_find(text, "\n");
     if (lf < 0) {
         return "";
     }
-    let rest = string::byte_slice(message, lf + 1, message.len());
-    let sep = string::byte_find(rest, "\r\n\r\n");
+    let start = lf + 1;
+    let crlf_sep = "\r\n\r\n";
+    let sep = find_text_from(&text, start, &crlf_sep);
     if (sep >= 0) {
-        return string::byte_slice(rest, 0, sep);
+        return string::byte_slice(text, start, sep);
     }
-    let sep2 = string::byte_find(rest, "\n\n");
+    let lf_sep = "\n\n";
+    let sep2 = find_text_from(&text, start, &lf_sep);
     if (sep2 >= 0) {
-        return string::byte_slice(rest, 0, sep2);
+        return string::byte_slice(text, start, sep2);
     }
-    return rest;
+    return string::byte_slice(text, start, n);
 }
 
 fn body_offset_of(message: String) -> Int {
@@ -1140,6 +1228,33 @@ pub fn is_chunked_headers(headers: &String) -> Bool {
     let name = "Transfer-Encoding";
     let needle = "chunked";
     return header_value_contains_ci(headers.to_string(), name, needle);
+}
+
+/// 指定范围（`[start, end)`）文本是否声明 `Transfer-Encoding: chunked`（不切片整块头文本）。
+pub fn is_chunked_headers_in_range(text: &String, start: Int, end: Int) -> Bool {
+    let name = "Transfer-Encoding";
+    let needle = "chunked";
+    return header_value_contains_ci_in_range(text, start, end, &name, &needle);
+}
+
+/// 指定范围（`[start, end)`）文本中 `Content-Length` 的值（缺失/非法/负数返回 -1）。
+pub fn content_length_in_range(text: &String, start: Int, end: Int) -> Int {
+    let name = "Content-Length";
+    let value = header_get_value_in_range(text, start, end, &name);
+    if (value.len() == 0) {
+        return -1;
+    }
+    match (value.parse_int()) {
+        case some(v) => {
+            if (v < 0) {
+                return -1;
+            }
+            return v;
+        }
+        case none => {
+            return -1;
+        }
+    }
 }
 
 fn content_length_of(headers: String) -> Int {
@@ -1409,7 +1524,7 @@ pub fn request_query(request: &String) -> String {
 
 /// 请求头部块（不含起始行与末尾空行）。
 pub fn request_headers(request: &String) -> String {
-    return header_block_of(request.to_string());
+    return header_block_of(request);
 }
 
 fn first_line_end_of(text: &String) -> Int {
@@ -1463,23 +1578,24 @@ pub fn request_header(request: &String, name: &String) -> String {
     return header_get_from(&body, start, name);
 }
 
-/// 读取请求体（Transfer-Encoding: chunked 时自动解码）。
+/// 读取请求体（Transfer-Encoding: chunked 时自动解码；不分配整块头文本）。
 pub fn request_body(request: &String) -> Result<String, Error> {
     let text = request.to_string();
     let off = body_offset_of(text);
     if (off < 0) {
         return ok("");
     }
-    let raw = string::byte_slice(text, off, text.len());
-    let hdrs = request_headers(request);
-    if (is_chunked_headers(&hdrs)) {
+    let header_start = first_line_end_of(&text);
+    let n = text.len();
+    if (is_chunked_headers_in_range(&text, header_start, off)) {
+        let raw = string::byte_slice(text, off, n);
         return decode_chunked(&raw);
     }
-    let len = content_length_of(hdrs);
-    if (len >= 0 && raw.len() > len) {
-        return ok(string::byte_slice(raw, 0, len));
+    let len = content_length_in_range(&text, header_start, off);
+    if (len >= 0 && n - off > len) {
+        return ok(string::byte_slice(text, off, off + len));
     }
-    return ok(raw);
+    return ok(string::byte_slice(text, off, n));
 }
 
 // ---- 导出：响应解析 ----
@@ -1548,7 +1664,7 @@ pub fn response_reason(response: &String) -> String {
 
 /// 响应头部块（不含状态行与末尾空行）。
 pub fn response_headers(response: &String) -> String {
-    return header_block_of(response.to_string());
+    return header_block_of(response);
 }
 
 /// 读取响应中指定头的值。
@@ -1558,26 +1674,24 @@ pub fn response_header(response: &String, name: &String) -> String {
     return header_get_from(&body, start, name);
 }
 
-/// 读取响应体（chunked 自动解码；Content-Length 存在时按长度截取）。
+/// 读取响应体（chunked 自动解码；Content-Length 存在时按长度截取；不分配整块头文本）。
 pub fn response_body(response: &String) -> Result<String, Error> {
     let text = response.to_string();
     let off = body_offset_of(text);
     if (off < 0) {
         return ok("");
     }
-    var raw = string::byte_slice(text, off, text.len());
-    let hdrs = response_headers(response);
-    if (is_chunked_headers(&hdrs)) {
+    let header_start = first_line_end_of(&text);
+    let n = text.len();
+    if (is_chunked_headers_in_range(&text, header_start, off)) {
+        let raw = string::byte_slice(text, off, n);
         return decode_chunked(&raw);
     }
-    let len = content_length_of(hdrs);
-    if (len >= 0) {
-        if (raw.len() > len) {
-            raw = string::byte_slice(raw, 0, len);
-        }
-        return ok(raw);
+    let len = content_length_in_range(&text, header_start, off);
+    if (len >= 0 && n - off > len) {
+        return ok(string::byte_slice(text, off, off + len));
     }
-    return ok(raw);
+    return ok(string::byte_slice(text, off, n));
 }
 
 // ---- 导出：传输编码 ----
@@ -1817,6 +1931,283 @@ pub fn chunked_text_complete(text: &String, start: Int) -> Bool {
         }
     }
     return false;
+}
+
+// ---- 内部：原生缓冲扫描（unsafe load_u8，零 String 分配） ----
+//
+// 供零 String 读导出（server_read_request_into / client_read_response_into）使用：
+// 直接读取调用方原生缓冲字节，扫描头边界、Content-Length 与 chunked 完整性，
+// 语义与 String 版 helper（header_end_of_text / content_length / is_chunked / chunked_text_complete）
+// 保持一致，全程不构造任何 String。
+
+fn native_byte(ptr: Int, offset: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_u8(ptr + offset);
+    };
+    return value & 0xFF;
+}
+
+fn native_trimmed(ptr: Int, start: Int, end: Int) -> Span {
+    var s = start;
+    var e = end;
+    while (s < e && is_ws_byte(native_byte(ptr, s))) {
+        s += 1;
+    }
+    while (e > s && is_ws_byte(native_byte(ptr, e - 1))) {
+        e -= 1;
+    }
+    return Span { start: s, end: e, found: true };
+}
+
+fn native_line_end(ptr: Int, from: Int, limit: Int) -> Int {
+    var i = from;
+    while (i < limit && native_byte(ptr, i) != 10) {
+        i += 1;
+    }
+    return i;
+}
+
+fn native_range_equal_ci(ptr: Int, start: Int, end: Int, pattern: &String) -> Bool {
+    let pat = pattern.to_string();
+    let plen = pat.len();
+    if (end - start != plen) {
+        return false;
+    }
+    var i = 0;
+    while (i < plen) {
+        if (ascii_lower_byte(native_byte(ptr, start + i)) != ascii_lower_byte(string::byte_at(pat, i))) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn native_range_contains_ci(ptr: Int, start: Int, end: Int, needle: &String) -> Bool {
+    let pat = needle.to_string();
+    let m = pat.len();
+    if (m == 0) {
+        return true;
+    }
+    if (end - start < m) {
+        return false;
+    }
+    var i = start;
+    while (i + m <= end) {
+        var j = 0;
+        var matched = true;
+        while (j < m) {
+            if (ascii_lower_byte(native_byte(ptr, i + j)) != ascii_lower_byte(string::byte_at(pat, j))) {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if (matched) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn native_find_header_value(ptr: Int, start: Int, end: Int, name: &String) -> Span {
+    var result = Span { start: 0, end: 0, found: false };
+    var pos = start;
+    var done = false;
+    while (!done && pos < end) {
+        let lf = native_line_end(ptr, pos, end);
+        let line_span = native_trimmed(ptr, pos, lf);
+        pos = lf + 1;
+        if (line_span.start < line_span.end) {
+            var colon = line_span.start;
+            while (colon < line_span.end && native_byte(ptr, colon) != 58) {
+                colon += 1;
+            }
+            if (colon > line_span.start && colon < line_span.end) {
+                let key_span = native_trimmed(ptr, line_span.start, colon);
+                if (native_range_equal_ci(ptr, key_span.start, key_span.end, name)) {
+                    result = native_trimmed(ptr, colon + 1, line_span.end);
+                    done = true;
+                }
+            }
+        }
+    }
+    return result;
+}
+
+fn native_parse_int_span(ptr: Int, start: Int, end: Int) -> Int {
+    if (start >= end) {
+        return -1;
+    }
+    var pos = start;
+    var negative = false;
+    let first = native_byte(ptr, pos);
+    if (first == 43 || first == 45) {
+        if (first == 45) {
+            negative = true;
+        }
+        pos += 1;
+    }
+    if (pos >= end) {
+        return -1;
+    }
+    var acc = 0;
+    while (pos < end) {
+        let b = native_byte(ptr, pos);
+        if (b < 48 || b > 57) {
+            return -1;
+        }
+        let digit = b - 48;
+        if (acc > 922337203685477580 || (acc == 922337203685477580 && digit > 7)) {
+            return -1;
+        }
+        acc = acc * 10 + digit;
+        pos += 1;
+    }
+    if (negative) {
+        return -1;
+    }
+    return acc;
+}
+
+/// 原生缓冲中消息头边界（优先 CRLFCRLF 返回索引 + 4，其次 LFLF 返回索引 + 2，未找到返回 -1）。
+pub fn native_header_end(ptr: Int, len: Int) -> Int {
+    var i = 0;
+    while (i + 3 < len) {
+        if (native_byte(ptr, i) == 13 && native_byte(ptr, i + 1) == 10 && native_byte(ptr, i + 2) == 13 && native_byte(ptr, i + 3) == 10) {
+            return i + 4;
+        }
+        i += 1;
+    }
+    var j = 0;
+    while (j + 1 < len) {
+        if (native_byte(ptr, j) == 10 && native_byte(ptr, j + 1) == 10) {
+            return j + 2;
+        }
+        j += 1;
+    }
+    return -1;
+}
+
+/// 原生缓冲 `[start, end)` 中 `Content-Length` 值（缺失/非法/负数返回 -1）。
+pub fn native_content_length(ptr: Int, start: Int, end: Int) -> Int {
+    let name = "Content-Length";
+    let value_span = native_find_header_value(ptr, start, end, &name);
+    if (value_span.start >= value_span.end) {
+        return -1;
+    }
+    return native_parse_int_span(ptr, value_span.start, value_span.end);
+}
+
+/// 原生缓冲 `[start, end)` 是否声明 `Transfer-Encoding: chunked`。
+pub fn native_is_chunked(ptr: Int, start: Int, end: Int) -> Bool {
+    let name = "Transfer-Encoding";
+    let needle = "chunked";
+    let value_span = native_find_header_value(ptr, start, end, &name);
+    if (value_span.start >= value_span.end) {
+        return false;
+    }
+    return native_range_contains_ci(ptr, value_span.start, value_span.end, &needle);
+}
+
+fn native_parse_hex_size(ptr: Int, start: Int, end: Int) -> Int {
+    var first = start;
+    var last = end;
+    while (first < last && is_ws_byte(native_byte(ptr, first))) {
+        first += 1;
+    }
+    while (last > first && is_ws_byte(native_byte(ptr, last - 1))) {
+        last -= 1;
+    }
+    if (first >= last) {
+        return -1;
+    }
+    var acc = 0;
+    var i = first;
+    while (i < last) {
+        let v = hex_value(native_byte(ptr, i));
+        if (v < 0) {
+            return -1;
+        }
+        if (acc > 0x07FFFFFF) {
+            return -1;
+        }
+        acc = (acc << 4) | v;
+        i += 1;
+    }
+    return acc;
+}
+
+/// 原生缓冲中从 `start` 开始的 chunked 消息体是否已包含完整终止 chunk
+/// （语义与 `chunked_text_complete` 一致，不分配任何 String）。
+pub fn native_chunked_complete(ptr: Int, len: Int, start: Int) -> Bool {
+    var pos = start;
+    if (pos < 0) {
+        pos = 0;
+    }
+    var complete = false;
+    var done = false;
+    while (!done) {
+        if (pos >= len) {
+            done = true;
+        } else {
+            var line_end = -1;
+            var sep_len = 0;
+            var scan = pos;
+            while (scan < len) {
+                let b = native_byte(ptr, scan);
+                if (b == 13) {
+                    if (scan + 1 < len && native_byte(ptr, scan + 1) == 10) {
+                        line_end = scan;
+                        sep_len = 2;
+                        break;
+                    }
+                } else if (b == 10) {
+                    line_end = scan;
+                    sep_len = 1;
+                    break;
+                }
+                scan += 1;
+            }
+            if (line_end < 0) {
+                done = true;
+            } else {
+                var size_end = line_end;
+                var k = pos;
+                while (k < line_end) {
+                    if (native_byte(ptr, k) == 59) {
+                        size_end = k;
+                        break;
+                    }
+                    k += 1;
+                }
+                let size = native_parse_hex_size(ptr, pos, size_end);
+                if (size < 0) {
+                    done = true;
+                } else {
+                    pos = line_end + sep_len;
+                    if (size == 0) {
+                        complete = true;
+                        done = true;
+                    } else if (pos + size > len) {
+                        done = true;
+                    } else {
+                        pos = pos + size;
+                        if (pos + 2 <= len && native_byte(ptr, pos) == 13 && native_byte(ptr, pos + 1) == 10) {
+                            pos += 2;
+                        } else if (pos < len && native_byte(ptr, pos) == 10) {
+                            pos += 1;
+                        } else {
+                            done = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return complete;
 }
 
 /// 解码 `Transfer-Encoding: chunked` 消息体。

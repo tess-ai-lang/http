@@ -1,7 +1,7 @@
 # Tess.Http L2 plugin .tlb build script (tessc 0.6.14+)
 #
 # Usage (Windows PowerShell 5.1 / PowerShell 7+; other platforms may use pwsh):
-#   powershell -File build.ps1 [-SourceDir src/http] [-OutputDir dist] [-Platform win|posix] [-NetTlb libs/tess.net.0.1.1.tlb]
+#   powershell -File build.ps1 [-SourceDir src/http] [-OutputDir dist] [-Platform win|posix] [-NetTlb libs/tess.net.0.1.2.tlb]
 #
 # Builds <OutputDir>/tess.http.<version>.tlb from <SourceDir>/tess.http.tess.
 # The HTTP sources depend on the Tess.Net plugin via `import plugin::tess_net;`
@@ -20,7 +20,7 @@ param(
     [string]$OutputDir = "dist",
     [ValidateSet("win", "posix")]
     [string]$Platform = $(if ($env:OS -eq "Windows_NT") { "win" } else { "posix" }),
-    [string]$NetTlb = "libs/tess.net.0.1.1.tlb"
+    [string]$NetTlb = "libs/tess.net.0.1.2.tlb"
 )
 
 function Show-Step([string]$Command) {
@@ -46,7 +46,7 @@ if ($null -eq (Get-Command tessc -ErrorAction SilentlyContinue)) {
 }
 Show-Step "Test-Path `"$NetTlb`""
 if (-not (Test-Path $NetTlb)) {
-    throw "net tlb not found: $NetTlb (expected libs/tess.net.0.1.1.tlb; for POSIX pass a posix-target tess.net .tlb via -NetTlb)"
+    throw "net tlb not found: $NetTlb (expected libs/tess.net.0.1.2.tlb; for POSIX pass a posix-target tess.net .tlb via -NetTlb)"
 }
 
 $Manifest = Join-Path $RepoRoot "tess.toml"
