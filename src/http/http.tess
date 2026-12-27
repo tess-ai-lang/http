@@ -988,14 +988,14 @@ fn header_value_contains_ci_in_range(text: &String, start: Int, end: Int, name: 
     return false;
 }
 
-fn header_get_value(headers: String, name: String) -> String {
-    return header_get_value_in_range(&headers, 0, headers.len(), &name);
+fn header_get_value(headers: &String, name: &String) -> String {
+    return header_get_value_in_range(headers, 0, headers.len(), name);
 }
 
-fn header_has_value(headers: String, name: String) -> Bool {
+fn header_has_value(headers: &String, name: &String) -> Bool {
     let body = headers.to_string();
     let n = body.len();
-    let name_span = span_trimmed(&name, 0, name.len());
+    let name_span = span_trimmed(name, 0, name.len());
     var pos = 0;
     while (pos <= n) {
         let lf = line_end_from(&body, pos);
@@ -1012,17 +1012,17 @@ fn header_has_value(headers: String, name: String) -> Bool {
             continue;
         }
         let key_span = span_trimmed(&body, line_span.start, colon);
-        if (range_equal_ci(&body, key_span.start, key_span.end, &name, name_span.start, name_span.end)) {
+        if (range_equal_ci(&body, key_span.start, key_span.end, name, name_span.start, name_span.end)) {
             return true;
         }
     }
     return false;
 }
 
-fn header_value_contains_ci(headers: String, name: String, needle: String) -> Bool {
+fn header_value_contains_ci(headers: &String, name: &String, needle: &String) -> Bool {
     let body = headers.to_string();
     let n = body.len();
-    let name_span = span_trimmed(&name, 0, name.len());
+    let name_span = span_trimmed(name, 0, name.len());
     var pos = 0;
     while (pos <= n) {
         let lf = line_end_from(&body, pos);
@@ -1039,18 +1039,20 @@ fn header_value_contains_ci(headers: String, name: String, needle: String) -> Bo
             continue;
         }
         let key_span = span_trimmed(&body, line_span.start, colon);
-        if (range_equal_ci(&body, key_span.start, key_span.end, &name, name_span.start, name_span.end)) {
+        if (range_equal_ci(&body, key_span.start, key_span.end, name, name_span.start, name_span.end)) {
             let value_span = span_trimmed(&body, colon + 1, line_span.end);
-            return range_contains_ci(&body, value_span.start, value_span.end, &needle);
+            return range_contains_ci(&body, value_span.start, value_span.end, needle);
         }
     }
     return false;
 }
 
-fn header_set_value(headers: String, name: String, value: String) -> String {
+fn header_set_value(headers: &String, name: &String, value: &String) -> String {
     let body = headers.to_string();
+    let name_text = name.to_string();
+    let value_text = value.to_string();
     let n = body.len();
-    let name_span = span_trimmed(&name, 0, name.len());
+    let name_span = span_trimmed(&name_text, 0, name_text.len());
     var out = "";
     var pos = 0;
     while (pos <= n) {
@@ -1066,25 +1068,26 @@ fn header_set_value(headers: String, name: String, value: String) -> String {
         }
         if (colon > line_span.start && colon < line_span.end) {
             let key_span = span_trimmed(&body, line_span.start, colon);
-            if (range_equal_ci(&body, key_span.start, key_span.end, &name, name_span.start, name_span.end)) {
+            if (range_equal_ci(&body, key_span.start, key_span.end, &name_text, name_span.start, name_span.end)) {
                 continue;
             }
         }
         out = out + string::byte_slice(body, line_span.start, line_span.end) + CRLF;
     }
     if (name_span.start < name_span.end) {
-        let value_span = span_trimmed(&value, 0, value.len());
-        let header_name = string::byte_slice(name, name_span.start, name_span.end);
-        let header_value = string::byte_slice(value, value_span.start, value_span.end);
+        let value_span = span_trimmed(&value_text, 0, value_text.len());
+        let header_name = string::byte_slice(name_text, name_span.start, name_span.end);
+        let header_value = string::byte_slice(value_text, value_span.start, value_span.end);
         out = out + format("{}: {}\r\n", header_name, header_value);
     }
     return out;
 }
 
-fn header_remove_value(headers: String, name: String) -> String {
+fn header_remove_value(headers: &String, name: &String) -> String {
     let body = headers.to_string();
+    let name_text = name.to_string();
     let n = body.len();
-    let name_span = span_trimmed(&name, 0, name.len());
+    let name_span = span_trimmed(&name_text, 0, name_text.len());
     var out = "";
     var pos = 0;
     while (pos <= n) {
@@ -1100,7 +1103,7 @@ fn header_remove_value(headers: String, name: String) -> String {
         }
         if (colon > line_span.start && colon < line_span.end) {
             let key_span = span_trimmed(&body, line_span.start, colon);
-            if (range_equal_ci(&body, key_span.start, key_span.end, &name, name_span.start, name_span.end)) {
+            if (range_equal_ci(&body, key_span.start, key_span.end, &name_text, name_span.start, name_span.end)) {
                 continue;
             }
         }
@@ -1111,7 +1114,7 @@ fn header_remove_value(headers: String, name: String) -> String {
 
 /// 读取头部块中指定头的值（名字大小写不敏感；不存在返回空字符串）。
 pub fn header_get(headers: &String, name: &String) -> String {
-    return header_get_value(headers.to_string(), name.to_string());
+    return header_get_value(headers, name);
 }
 
 /// 读取指定范围（`[start, end)`）文本中某头的值（不切片整块头文本；语义同 `header_get`）。
@@ -1121,17 +1124,17 @@ pub fn header_get_in_range(text: &String, start: Int, end: Int, name: &String) -
 
 /// 头部块中是否存在指定头。
 pub fn header_has(headers: &String, name: &String) -> Bool {
-    return header_has_value(headers.to_string(), name.to_string());
+    return header_has_value(headers, name);
 }
 
 /// 设置头部（同名替换，不存在则追加），返回规范化的 CRLF 头部块。
 pub fn header_set(headers: &String, name: &String, value: &String) -> String {
-    return header_set_value(headers.to_string(), name.to_string(), value.to_string());
+    return header_set_value(headers, name, value);
 }
 
 /// 删除指定头（大小写不敏感），返回规范化的 CRLF 头部块。
 pub fn header_remove(headers: &String, name: &String) -> String {
-    return header_remove_value(headers.to_string(), name.to_string());
+    return header_remove_value(headers, name);
 }
 
 // ---- 内部：消息头块与消息体定位 ----
@@ -1184,12 +1187,13 @@ fn header_block_of(message: &String) -> String {
     return string::byte_slice(text, start, n);
 }
 
-fn body_offset_of(message: String) -> Int {
-    let sep = string::byte_find(message, "\r\n\r\n");
+fn body_offset_of(message: &String) -> Int {
+    let text = message.to_string();
+    let sep = string::byte_find(text, "\r\n\r\n");
     if (sep >= 0) {
         return sep + 4;
     }
-    let sep2 = string::byte_find(message, "\n\n");
+    let sep2 = string::byte_find(text, "\n\n");
     if (sep2 >= 0) {
         return sep2 + 2;
     }
@@ -1227,7 +1231,7 @@ fn range_starts_with_exact(text: &String, start: Int, end: Int, prefix: &String)
 pub fn is_chunked_headers(headers: &String) -> Bool {
     let name = "Transfer-Encoding";
     let needle = "chunked";
-    return header_value_contains_ci(headers.to_string(), name, needle);
+    return header_value_contains_ci(headers, &name, &needle);
 }
 
 /// 指定范围（`[start, end)`）文本是否声明 `Transfer-Encoding: chunked`（不切片整块头文本）。
@@ -1257,8 +1261,9 @@ pub fn content_length_in_range(text: &String, start: Int, end: Int) -> Int {
     }
 }
 
-fn content_length_of(headers: String) -> Int {
-    let text = header_get_value(headers, "Content-Length");
+fn content_length_of(headers: &String) -> Int {
+    let name = "Content-Length";
+    let text = header_get_value(headers, &name);
     if (text.len() == 0) {
         return -1;
     }
@@ -1304,6 +1309,8 @@ fn normalize_method(method: &String) -> String {
 
 // 报文组装放在无提前返回的函数中：tessc 0.6.16 在存在提前返回的函数里不会对
 // 后续 String 重赋值插入 release，导致拼接中间值保留。调用方完成校验后再调用本函数。
+// 0.1.4 实测：把头块/正文副本提升为多个局部 String 或改用单次 format 总装，会在插件镜像内
+// 同时保留更多局部 String（server_respond 残留约 +110 B），故仍保持逐段拼接、仅减少入口处副本。
 fn compose_request(verb: &String, url: &String, parts: UrlParts, base_headers: &String, payload: &String, needs_length: Bool, has_host: Bool, has_length: Bool, has_connection: Bool) -> String {
     var out = "";
     out = out + verb.to_string();
@@ -1363,13 +1370,14 @@ pub fn build_request(method: &String, url: &String, headers: &String, body: &Str
     if (!is_http && !is_https) {
         return err(Error::new(format("unsupported scheme: {}", url_parts_scheme(url, parts))));
     }
-    let base_headers = headers.to_string();
-    let payload = body.to_string();
-    let needs_length = payload.len() > 0 || verb == "POST" || verb == "PUT" || verb == "PATCH";
-    let has_host = header_has_value(base_headers, "Host");
-    let has_length = header_has_value(base_headers, "Content-Length");
-    let has_connection = header_has_value(base_headers, "Connection");
-    let request_text = compose_request(&verb, url, parts, &base_headers, &payload, needs_length, has_host, has_length, has_connection);
+    let needs_length = body.len() > 0 || verb == "POST" || verb == "PUT" || verb == "PATCH";
+    let host_name = "Host";
+    let length_name = "Content-Length";
+    let connection_name = "Connection";
+    let has_host = header_has_value(headers, &host_name);
+    let has_length = header_has_value(headers, &length_name);
+    let has_connection = header_has_value(headers, &connection_name);
+    let request_text = compose_request(&verb, url, parts, headers, body, needs_length, has_host, has_length, has_connection);
     return ok(request_text);
 }
 
@@ -1432,66 +1440,156 @@ pub fn build_response(status: Int, reason: &String, headers: &String, body: &Str
     if (status < 100 || status > 599) {
         return err(Error::new("invalid argument: status code must be 100..599"));
     }
-    let base_headers = headers.to_string();
-    let payload = body.to_string();
-    let has_length = header_has_value(base_headers, "Content-Length");
-    let has_connection = header_has_value(base_headers, "Connection");
-    let response_text = compose_response(status, reason, &base_headers, &payload, has_length, has_connection);
+    let length_name = "Content-Length";
+    let connection_name = "Connection";
+    let has_length = header_has_value(headers, &length_name);
+    let has_connection = header_has_value(headers, &connection_name);
+    let response_text = compose_response(status, reason, headers, body, has_length, has_connection);
     return ok(response_text);
 }
 
 /// 构建 `text/plain; charset=utf-8` 文本响应报文。
 pub fn build_text_response(status: Int, body: &String) -> Result<String, Error> {
     let headers = "Content-Type: text/plain; charset=utf-8\r\n";
-    let reason = status_text(status);
+    let reason = "";
     return build_response(status, &reason, &headers, body);
 }
 
 // ---- 导出：请求解析 ----
 
-fn request_space_part(request: &String, index: Int) -> Span {
+// 首行 token 范围扫描：一次复制完成首行定位、首尾 trim 与按空格分词，
+// 语义与 `first_line_span` + `space_token_span` 组合一致，避免多层 `.to_string()` 副本链。
+fn request_token_span(request: &String, index: Int) -> Span {
     let body = request.to_string();
-    let line = first_line_span(&body);
-    return space_token_span(&body, line, index);
+    let n = body.len();
+    var lf = 0;
+    while (lf < n && string::byte_at(body, lf) != 10) {
+        lf += 1;
+    }
+    var s = 0;
+    var e = lf;
+    while (s < e && is_ws_byte(string::byte_at(body, s))) {
+        s += 1;
+    }
+    while (e > s && is_ws_byte(string::byte_at(body, e - 1))) {
+        e -= 1;
+    }
+    var token = 0;
+    var start = s;
+    var i = s;
+    while (i <= e) {
+        let is_sep = i == e || string::byte_at(body, i) == 32;
+        if (is_sep) {
+            if (token == index) {
+                return Span { start: start, end: i, found: true };
+            }
+            token += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    return Span { start: 0, end: 0, found: false };
+}
+
+/// 请求行解析并写入调用方原生缓冲（零 String 结果）：输出 `method + "\n" + path`，
+/// 返回写入字节数；`path` 语义同 `request_path`。`dst` 为可写原生地址、`dst_cap`
+/// 为容量字节数；容量不足返回 `invalid argument: dst_cap ...` 且不写入任何字节。
+pub fn request_line_into(request: &String, dst: Int, dst_cap: Int) -> Result<Int, Error> {
+    if (dst == 0) {
+        return err(Error::new("invalid argument: dst must not be zero"));
+    }
+    if (dst_cap <= 0) {
+        return err(Error::new("invalid argument: dst_cap must be positive"));
+    }
+    let body = request.to_string();
+    let method_tok = request_token_span(request, 0);
+    let target_tok = request_token_span(request, 1);
+    var method_start = 0;
+    var method_len = 0;
+    if (method_tok.found) {
+        method_start = method_tok.start;
+        method_len = method_tok.end - method_tok.start;
+    }
+    var path_start = 0;
+    var path_len = 0;
+    var path_is_slash = false;
+    if (target_tok.found) {
+        var q = target_tok.start;
+        while (q < target_tok.end && string::byte_at(body, q) != 63) {
+            q += 1;
+        }
+        if (q < target_tok.end && q == target_tok.start) {
+            path_is_slash = true;
+            path_len = 1;
+        } else {
+            path_start = target_tok.start;
+            path_len = q - target_tok.start;
+        }
+    }
+    let needed = method_len + 1 + path_len;
+    if (needed > dst_cap) {
+        return err(Error::new("invalid argument: dst_cap is too small for request line"));
+    }
+    var out = 0;
+    var i = 0;
+    while (i < method_len) {
+        native_store_byte(dst, out, string::byte_at(body, method_start + i));
+        out += 1;
+        i += 1;
+    }
+    native_store_byte(dst, out, 10);
+    out += 1;
+    if (path_is_slash) {
+        native_store_byte(dst, out, 47);
+        out += 1;
+    } else {
+        i = 0;
+        while (i < path_len) {
+            native_store_byte(dst, out, string::byte_at(body, path_start + i));
+            out += 1;
+            i += 1;
+        }
+    }
+    return ok(out);
 }
 
 /// 请求方法（如 `GET`）。
 pub fn request_method(request: &String) -> String {
-    let body = request.to_string();
-    let tok = request_space_part(&body, 0);
+    let tok = request_token_span(request, 0);
     if (!tok.found) {
         return "";
     }
+    let body = request.to_string();
     return string::byte_slice(body, tok.start, tok.end);
 }
 
 /// 请求目标（如 `/path?query=1`）。
 pub fn request_target(request: &String) -> String {
-    let body = request.to_string();
-    let tok = request_space_part(&body, 1);
+    let tok = request_token_span(request, 1);
     if (!tok.found) {
         return "";
     }
+    let body = request.to_string();
     return string::byte_slice(body, tok.start, tok.end);
 }
 
 /// 请求版本（如 `HTTP/1.1`）。
 pub fn request_version(request: &String) -> String {
-    let body = request.to_string();
-    let tok = request_space_part(&body, 2);
+    let tok = request_token_span(request, 2);
     if (!tok.found) {
         return "";
     }
+    let body = request.to_string();
     return string::byte_slice(body, tok.start, tok.end);
 }
 
 /// 请求路径（请求目标中 `?` 之前的部分）。
 pub fn request_path(request: &String) -> String {
-    let body = request.to_string();
-    let tok = request_space_part(&body, 1);
+    let tok = request_token_span(request, 1);
     if (!tok.found) {
         return "";
     }
+    let body = request.to_string();
     var q = tok.start;
     while (q < tok.end && string::byte_at(body, q) != 63) {
         q += 1;
@@ -1507,11 +1605,11 @@ pub fn request_path(request: &String) -> String {
 
 /// 请求查询串（请求目标中 `?` 之后的部分，不含 `?`）。
 pub fn request_query(request: &String) -> String {
-    let body = request.to_string();
-    let tok = request_space_part(&body, 1);
+    let tok = request_token_span(request, 1);
     if (!tok.found) {
         return "";
     }
+    let body = request.to_string();
     var q = tok.start;
     while (q < tok.end && string::byte_at(body, q) != 63) {
         q += 1;
@@ -1581,7 +1679,7 @@ pub fn request_header(request: &String, name: &String) -> String {
 /// 读取请求体（Transfer-Encoding: chunked 时自动解码；不分配整块头文本）。
 pub fn request_body(request: &String) -> Result<String, Error> {
     let text = request.to_string();
-    let off = body_offset_of(text);
+    let off = body_offset_of(&text);
     if (off < 0) {
         return ok("");
     }
@@ -1677,7 +1775,7 @@ pub fn response_header(response: &String, name: &String) -> String {
 /// 读取响应体（chunked 自动解码；Content-Length 存在时按长度截取；不分配整块头文本）。
 pub fn response_body(response: &String) -> Result<String, Error> {
     let text = response.to_string();
-    let off = body_offset_of(text);
+    let off = body_offset_of(&text);
     if (off < 0) {
         return ok("");
     }
@@ -1946,6 +2044,13 @@ fn native_byte(ptr: Int, offset: Int) -> Int {
         value = load_u8(ptr + offset);
     };
     return value & 0xFF;
+}
+
+fn native_store_byte(ptr: Int, offset: Int, value: Int) -> Unit {
+    unsafe {
+        store_u8(ptr + offset, value & 0xFF);
+    };
+    return;
 }
 
 fn native_trimmed(ptr: Int, start: Int, end: Int) -> Span {

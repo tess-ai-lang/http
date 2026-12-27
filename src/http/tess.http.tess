@@ -49,7 +49,7 @@ pub fn package_name() -> String {
 
 /// 组件包版本（本文件内直接维护）。
 pub fn package_version() -> String {
-    return "0.1.3";
+    return "0.1.4";
 }
 
 /// 组件包目标平台（本文件内直接维护）。
@@ -69,7 +69,7 @@ pub fn max_response_size() -> Int {
 
 /// 默认 User-Agent 值。
 pub fn default_user_agent() -> String {
-    return "tess.http/0.1.3";
+    return "tess.http/0.1.4";
 }
 
 // ---- 导出：错误判定 ----
@@ -290,6 +290,13 @@ pub fn request_path(request: &String) -> String {
 /// 请求查询串。
 pub fn request_query(request: &String) -> String {
     return http::request_query(request);
+}
+
+/// 一次调用解析请求行并写入调用方原生缓冲（零 String 结果）：输出 `method + "\n" + path`，
+/// 返回写入字节数；`path` 语义同 `request_path`。`dst` 为可写原生地址（可用 `buffer_alloc`
+/// 分配并复用），`dst_cap` 为容量字节数；容量不足返回 `invalid argument: dst_cap ...` 且不写入。
+pub fn request_line_into(request: &String, dst: Int, dst_cap: Int) -> Result<Int, Error> {
+    return http::request_line_into(request, dst, dst_cap);
 }
 
 /// 请求头部块。

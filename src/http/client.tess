@@ -1,6 +1,6 @@
 // Tess.Http 客户端模块（基于 Tess.Net 流 API）
 //
-// 依赖：plugin::tess_net（libs/tess.net.0.1.2.tlb，export = "static"）。
+// 依赖：plugin::tess_net（libs/tess.net.0.1.3.tlb，export = "static"；关闭后句柄失效）。
 // 提供 HTTP/1.1 明文客户端：
 // - 低层：impl_connect / impl_send_request / impl_read_response / impl_close；
 // - 单次请求：impl_request / impl_request_url；
@@ -8,6 +8,7 @@
 // 0.1.2 起发送/写请求走 tess_net::stream_write_all_text，插件内不再经 [UInt8] 逐字节 push 扩容链。
 // 0.1.3 起读响应单出口/首块直赋、头部按范围扫描不做头块切片，并新增零 String 原生缓冲读导出
 // impl_read_response_into（tess_net::stream_read_text_into 写入调用方原生缓冲，unsafe 字节扫描）。
+// 0.1.4 起头部边界扫描单次复制完成 CRLFCRLF/LFLF 判定，并依赖 Tess.Net 0.1.3 释放句柄控制块。
 // 不支持 TLS：https 与其它非 http 协议返回 unsupported scheme 错误。
 
 import std::string;
@@ -16,40 +17,22 @@ import plugin::tess_net;
 
 // ---- 内部：响应行/头部边界文本扫描 ----
 
-fn find_crlfcrlf_in_text(buf: &String, from: Int) -> Int {
+fn header_end_of_text(buf: &String) -> Int {
     let source = buf.to_string();
     let n = source.len();
-    var i = from;
+    var i = 0;
     while (i + 3 < n) {
         if (string::byte_at(source, i) == 13 && string::byte_at(source, i + 1) == 10 && string::byte_at(source, i + 2) == 13 && string::byte_at(source, i + 3) == 10) {
-            return i;
+            return i + 4;
         }
         i += 1;
     }
-    return -1;
-}
-
-fn find_lflf_in_text(buf: &String, from: Int) -> Int {
-    let source = buf.to_string();
-    let n = source.len();
-    var i = from;
-    while (i + 1 < n) {
-        if (string::byte_at(source, i) == 10 && string::byte_at(source, i + 1) == 10) {
-            return i;
+    var j = 0;
+    while (j + 1 < n) {
+        if (string::byte_at(source, j) == 10 && string::byte_at(source, j + 1) == 10) {
+            return j + 2;
         }
-        i += 1;
-    }
-    return -1;
-}
-
-fn header_end_of_text(buf: &String) -> Int {
-    let idx = find_crlfcrlf_in_text(buf, 0);
-    if (idx >= 0) {
-        return idx + 4;
-    }
-    let idx2 = find_lflf_in_text(buf, 0);
-    if (idx2 >= 0) {
-        return idx2 + 2;
+        j += 1;
     }
     return -1;
 }

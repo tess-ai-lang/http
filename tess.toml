@@ -1,6 +1,6 @@
 [package]
 name = "tess_http"
-version = "0.1.3"
+version = "0.1.4"
 
 [lib]
 kind = "cdylib"
@@ -56,6 +56,7 @@ request_target = { symbol = "tess_http_request_target" }
 request_version = { symbol = "tess_http_request_version" }
 request_path = { symbol = "tess_http_request_path" }
 request_query = { symbol = "tess_http_request_query" }
+request_line_into = { symbol = "tess_http_request_line_into" }
 request_headers = { symbol = "tess_http_request_headers" }
 request_header = { symbol = "tess_http_request_header" }
 request_body = { symbol = "tess_http_request_body" }
@@ -101,8 +102,8 @@ client_read_response_into = { symbol = "tess_http_client_read_response_into" }
 plugin-mode = "static"
 
 [plugins.tess_http]
-tlb = "dist/tess.http.0.1.3.tlb"
+tlb = "dist/tess.http.0.1.4.tlb"
 
 [plugins.tess_net]
-tlb = "libs/tess.net.0.1.2.tlb"
+tlb = "libs/tess.net.0.1.3.tlb"
 export = "static"

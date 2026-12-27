@@ -71,6 +71,17 @@ fn expect_text_err(r: Result<String, Error>, ctx: String) -> String {
     }
 }
 
+fn expect_int_err(r: Result<Int, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+}
+
 // ---- 值参数包装 ----
 
 fn uenc(t: String) -> String {
@@ -311,11 +322,11 @@ fn native_ascii_text(ptr: Int, len: Int) -> String {
 
 fn check_metadata() -> Unit {
     assert(expect_text(tess_http::package_name(), "package_name") == "tess.http", "package name");
-    assert(expect_text(tess_http::package_version(), "package_version") == "0.1.3", "package version");
+    assert(expect_text(tess_http::package_version(), "package_version") == "0.1.4", "package version");
     assert(expect_text(tess_http::package_platform(), "package_platform").contains("x64"), "package platform");
     assert(expect_int(tess_http::default_timeout_ms(), "default_timeout_ms") == 10000, "default timeout");
     assert(expect_int(tess_http::max_response_size(), "max_response_size") == 16777216, "max response size");
-    assert(expect_text(tess_http::default_user_agent(), "default_user_agent") == "tess.http/0.1.3", "user agent");
+    assert(expect_text(tess_http::default_user_agent(), "default_user_agent") == "tess.http/0.1.4", "user agent");
     return;
 }
 
@@ -652,6 +663,35 @@ fn check_native_read_exports() -> Unit {
     return;
 }
 
+fn check_request_line_into() -> Unit {
+    let cap = 128;
+    let buf = alloc_buffer(cap);
+    let req1 = "GET /health?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    let n1 = expect_int(tess_http::request_line_into(&req1, buf, cap), "request_line_into get");
+    assert(native_ascii_text(buf, n1) == "GET\n/health", "request_line_into method path");
+
+    let req2 = "POST ?q=1 HTTP/1.1\r\n\r\n";
+    let n2 = expect_int(tess_http::request_line_into(&req2, buf, cap), "request_line_into query-only target");
+    assert(native_ascii_text(buf, n2) == "POST\n/", "request_line_into slash path");
+
+    let req3 = "GET\r\n\r\n";
+    let n3 = expect_int(tess_http::request_line_into(&req3, buf, cap), "request_line_into no target");
+    assert(native_ascii_text(buf, n3) == "GET\n", "request_line_into empty path");
+
+    let zero_msg = expect_int_err(tess_http::request_line_into(&req1, 0, cap), "request_line_into zero dst");
+    assert(is_invalid_arg_msg(zero_msg), "request_line_into zero dst invalid argument");
+    let cap_msg = expect_int_err(tess_http::request_line_into(&req1, buf, 0), "request_line_into zero cap");
+    assert(is_invalid_arg_msg(cap_msg), "request_line_into zero cap invalid argument");
+
+    let keep_len = expect_int(tess_http::request_line_into(&req1, buf, cap), "request_line_into refill");
+    assert(native_ascii_text(buf, keep_len) == "GET\n/health", "request_line_into refill value");
+    let small_msg = expect_int_err(tess_http::request_line_into(&req1, buf, 5), "request_line_into small cap");
+    assert(is_invalid_arg_msg(small_msg), "request_line_into small cap invalid argument");
+    assert(native_ascii_text(buf, keep_len) == "GET\n/health", "request_line_into no partial write on small cap");
+    free_buffer(buf);
+    return;
+}
+
 fn main() -> Result<Unit, Error> {
     check_metadata();
     check_protocol_exports();
@@ -661,6 +701,7 @@ fn main() -> Result<Unit, Error> {
     check_loopback_chunked();
     check_loopback_large();
     check_native_read_exports();
+    check_request_line_into();
     print("http plugin smoke: ok\n");
     return ok(());
 }
