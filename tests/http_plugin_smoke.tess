@@ -221,6 +221,10 @@ fn is_protocol_err_msg(t: String) -> Bool {
     return expect_bool(tess_http::is_protocol_error(&t), "is_protocol_error");
 }
 
+fn is_tls_msg(t: String) -> Bool {
+    return expect_bool(tess_http::is_tls(&t), "is_tls");
+}
+
 fn is_unsupported_msg(t: String) -> Bool {
     return expect_bool(tess_http::is_unsupported_scheme(&t), "is_unsupported_scheme");
 }
@@ -272,15 +276,24 @@ fn close_client(stream: Int) -> Unit {
     return;
 }
 
+fn tls_connect(host: String, port: Int, timeout_ms: Int) -> Result<Int, Error> {
+    return tess_http::tls_connect(&host, port, timeout_ms);
+}
+
+fn tls_close(stream: Int) -> Unit {
+    expect_unit(tess_http::tls_close(stream), "tls_close");
+    return;
+}
+
 // ---- 检查项 ----
 
 fn check_metadata() -> Unit {
     assert(expect_text(tess_http::package_name(), "package_name") == "tess.http", "package name");
-    assert(expect_text(tess_http::package_version(), "package_version").len() > 0, "package version");
+    assert(expect_text(tess_http::package_version(), "package_version") == "0.2.0", "package version");
     assert(expect_text(tess_http::package_platform(), "package_platform").contains("x64"), "package platform");
     assert(expect_int(tess_http::default_timeout_ms(), "default_timeout_ms") == 10000, "default timeout");
     assert(expect_int(tess_http::max_response_size(), "max_response_size") == 16777216, "max response size");
-    assert(expect_text(tess_http::default_user_agent(), "default_user_agent").starts_with("tess.http/"), "user agent");
+    assert(expect_text(tess_http::default_user_agent(), "default_user_agent") == "tess.http/0.2.0", "user agent");
     return;
 }
 
@@ -336,9 +349,30 @@ fn check_protocol_exports() -> Unit {
 }
 
 fn check_errors() -> Unit {
-    let msg = expect_text_err(get("https://example.com/secure", "", 1000), "https get");
-    assert(is_unsupported_msg(msg), "https unsupported scheme");
-    assert(msg.contains("TLS not supported"), "https error detail");
+    let tls_sample = "tls: handshake failed: certificate verify failed";
+    assert(is_tls_msg(tls_sample), "is_tls prefix");
+    assert(!is_tls_msg("timeout: recv timed out"), "is_tls negative");
+
+    let https_refused = expect_text_err(get("https://127.0.0.1:1/", "", 1000), "https get refused");
+    assert(!is_unsupported_msg(https_refused), "https scheme accepted");
+    assert(https_refused.len() > 0, "https refused detail");
+
+    let https_nohost = expect_text_err(request_url("GET", "https:///path", "", "", 1000), "https no host");
+    assert(is_invalid_arg_msg(https_nohost), "https requires host");
+
+    match (tls_connect("127.0.0.1", 1, 1000)) {
+        case ok(handle) => {
+            tls_close(handle);
+            panic("tls connect to closed port must fail");
+        }
+        case err(e) => {
+            assert(!is_unsupported_msg(e.message), "tls_connect scheme accepted");
+            assert(e.message.len() > 0, "tls_connect error detail");
+        }
+    }
+    tls_close(0);
+    let closed_msg = expect_text_err(tess_http::tls_read(0, 16, 1000), "tls_read closed");
+    assert(is_kind_msg(closed_msg, "closed"), "tls_read closed error");
 
     let msg2 = expect_text_err(request_url("GET", "ftp://example.com/file", "", "", 1000), "ftp request");
     assert(is_unsupported_msg(msg2), "ftp unsupported scheme");

@@ -1,6 +1,6 @@
 [package]
 name = "tess_http"
-version = "0.1.0"
+version = "0.2.0"
 
 [lib]
 kind = "cdylib"
@@ -20,6 +20,7 @@ is_timeout = { symbol = "tess_http_is_timeout" }
 is_invalid_argument = { symbol = "tess_http_is_invalid_argument" }
 is_protocol_error = { symbol = "tess_http_is_protocol_error" }
 is_unsupported_scheme = { symbol = "tess_http_is_unsupported_scheme" }
+is_tls = { symbol = "tess_http_is_tls" }
 is_closed = { symbol = "tess_http_is_closed" }
 is_connection_refused = { symbol = "tess_http_is_connection_refused" }
 string_to_bytes = { symbol = "tess_http_string_to_bytes" }
@@ -83,6 +84,10 @@ put = { symbol = "tess_http_put" }
 patch = { symbol = "tess_http_patch" }
 delete = { symbol = "tess_http_delete" }
 head = { symbol = "tess_http_head" }
+tls_connect = { symbol = "tess_http_tls_connect" }
+tls_send = { symbol = "tess_http_tls_send" }
+tls_read = { symbol = "tess_http_tls_read" }
+tls_close = { symbol = "tess_http_tls_close" }
 server_listen = { symbol = "tess_http_server_listen" }
 server_local_addr = { symbol = "tess_http_server_local_addr" }
 server_accept = { symbol = "tess_http_server_accept" }
@@ -97,7 +102,7 @@ server_close_listener = { symbol = "tess_http_server_close_listener" }
 plugin-mode = "static"
 
 [plugins.tess_http]
-tlb = "dist/tess.http.0.1.0.tlb"
+tlb = "dist/tess.http.0.2.0.tlb"
 
 [plugins.tess_net]
 tlb = "libs/tess.net.0.1.0.tlb"

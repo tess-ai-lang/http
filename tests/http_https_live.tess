@@ -1,0 +1,66 @@
+// Tess.Http HTTPS 联网实测（仓库根目录运行：tessc run tests/http_https_live.tess）
+// 说明：需要可访问外网（example.com:443）且 OpenSSL 3 运行时库可被加载
+// （Windows：libssl-3-x64.dll / libcrypto-3-x64.dll 位于 exe 同目录或 PATH；
+//  POSIX：libssl.so.3 / libcrypto.so.3）。离线环境请跳过本测试，改用
+// tests/http_plugin_smoke.tess 的离线校验。
+
+import plugin::tess_http;
+
+fn expect_int(r: Result<Int, Error>, ctx: String) -> Int {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn expect_text(r: Result<String, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn get(url: String, headers: String, timeout_ms: Int) -> Result<String, Error> {
+    return tess_http::get(&url, &headers, timeout_ms);
+}
+
+fn rstatus(r: String) -> Result<Int, Error> {
+    return tess_http::response_status(&r);
+}
+
+fn resp_body(r: String) -> Result<String, Error> {
+    return tess_http::response_body(&r);
+}
+
+fn token(host: String, timeout_ms: Int) -> String {
+    let client = expect_int(tess_http::tls_connect(&host, 443, timeout_ms), "tls_connect");
+    let req = "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
+    expect_int(tess_http::tls_send(client, &req, timeout_ms), "tls_send");
+    let chunk = expect_text(tess_http::tls_read(client, 4096, timeout_ms), "tls_read");
+    tess_http::tls_close(client);
+    return chunk;
+}
+
+fn main() -> Result<Unit, Error> {
+    let url = "https://example.com/";
+    let headers = "";
+    let response = expect_text(get(url, headers, 15000), "https get example.com");
+    let status = expect_int(rstatus(response), "response_status");
+    assert(status == 200, "https status 200");
+    let body = expect_text(resp_body(response), "response_body");
+    assert(body.len() > 0, "https response body non-empty");
+
+    let raw = token("example.com", 15000);
+    assert(raw.len() > 0, "tls raw read non-empty");
+    assert(raw.starts_with("HTTP/1.1 "), "tls raw response starts with status line");
+    print("http https live: ok\n");
+    return ok(());
+}

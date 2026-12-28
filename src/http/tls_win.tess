@@ -1,0 +1,766 @@
+// Tess.Http TLS — Windows x86-64 后端（ws2_32 + kernel32 + OpenSSL 3）
+//
+// 运行时依赖：libssl-3-x64.dll、libcrypto-3-x64.dll（需位于宿主 exe 同目录或 PATH）。
+// 证书校验：默认信任库（OpenSSL 默认路径 / SSL_CERT_FILE / OpenSSL DLL 相对目录
+// 下的 etc\ssl\cert.pem 等 / Git for Windows 常见路径），严格校验证书链与主机名。
+// POSIX 构建时由 build.ps1 在暂存目录用 tls_posix.tess 替换本文件后编译。
+
+import std::cli;
+import std::string;
+import "tls_common.tess" as common;
+
+// ---- kernel32（默认库） ----
+extern fn GetProcessHeap() -> Int;
+extern fn HeapAlloc(heap: Int, flags: Int, bytes: Int) -> Int;
+extern fn HeapFree(heap: Int, flags: Int, memory: Int) -> Int;
+extern fn GetTickCount64() -> Int;
+extern fn GetModuleHandleA(name: Int) -> Int;
+extern fn GetModuleFileNameA(module: Int, filename: Int, size: Int) -> Int;
+
+// ---- ws2_32 ----
+extern "ws2_32.dll" fn WSAStartup(version: Int, data: Int) -> Int;
+extern "ws2_32.dll" fn WSAGetLastError() -> Int;
+extern "ws2_32.dll" fn socket(family: Int, kind: Int, protocol: Int) -> Int;
+extern "ws2_32.dll" fn connect(sock: Int, address: Int, address_len: Int) -> Int;
+extern "ws2_32.dll" fn select(nfds: Int, readfds: Int, writefds: Int, exceptfds: Int, timeout: Int) -> Int;
+extern "ws2_32.dll" fn ioctlsocket(sock: Int, cmd: Int, arg: Int) -> Int;
+extern "ws2_32.dll" fn setsockopt(sock: Int, level: Int, name: Int, value: Int, value_len: Int) -> Int;
+extern "ws2_32.dll" fn getsockopt(sock: Int, level: Int, name: Int, value: Int, value_len: Int) -> Int;
+extern "ws2_32.dll" fn closesocket(sock: Int) -> Int;
+extern "ws2_32.dll" fn getaddrinfo(node: Int, service: Int, hints: Int, result: Int) -> Int;
+extern "ws2_32.dll" fn freeaddrinfo(info: Int) -> Unit;
+
+// ---- OpenSSL 3（libssl） ----
+extern "libssl-3-x64.dll" fn TLS_client_method() -> Int;
+extern "libssl-3-x64.dll" fn SSL_CTX_new(method: Int) -> Int;
+extern "libssl-3-x64.dll" fn SSL_CTX_free(ctx: Int) -> Unit;
+extern "libssl-3-x64.dll" fn SSL_CTX_set_default_verify_paths(ctx: Int) -> Int;
+extern "libssl-3-x64.dll" fn SSL_CTX_load_verify_locations(ctx: Int, file: Int, path: Int) -> Int;
+extern "libssl-3-x64.dll" fn SSL_CTX_set_verify(ctx: Int, mode: Int, callback: Int) -> Unit;
+extern "libssl-3-x64.dll" fn SSL_new(ctx: Int) -> Int;
+extern "libssl-3-x64.dll" fn SSL_free(ssl: Int) -> Unit;
+extern "libssl-3-x64.dll" fn SSL_set_fd(ssl: Int, fd: Int) -> Int;
+extern "libssl-3-x64.dll" fn SSL_set1_host(ssl: Int, host: Int) -> Int;
+extern "libssl-3-x64.dll" fn SSL_ctrl(ssl: Int, cmd: Int, larg: Int, parg: Int) -> Int;
+extern "libssl-3-x64.dll" fn SSL_get0_param(ssl: Int) -> Int;
+extern "libssl-3-x64.dll" fn SSL_connect(ssl: Int) -> Int;
+extern "libssl-3-x64.dll" fn SSL_read(ssl: Int, buffer: Int, num: Int) -> Int;
+extern "libssl-3-x64.dll" fn SSL_write(ssl: Int, buffer: Int, num: Int) -> Int;
+extern "libssl-3-x64.dll" fn SSL_get_error(ssl: Int, ret: Int) -> Int;
+extern "libssl-3-x64.dll" fn SSL_shutdown(ssl: Int) -> Int;
+
+// ---- OpenSSL 3（libcrypto） ----
+extern "libcrypto-3-x64.dll" fn ERR_get_error() -> Int;
+extern "libcrypto-3-x64.dll" fn ERR_error_string_n(code: Int, buffer: Int, len: Int) -> Unit;
+extern "libcrypto-3-x64.dll" fn ERR_clear_error() -> Unit;
+extern "libcrypto-3-x64.dll" fn X509_VERIFY_PARAM_set1_ip_asc(param: Int, ip: Int) -> Int;
+
+// ---- 常量 ----
+const SOL_SOCKET: Int = 0xFFFF;
+const SO_ERROR: Int = 0x1007;
+const SO_RCVTIMEO: Int = 0x1006;
+const SO_SNDTIMEO: Int = 0x1005;
+const SOCK_STREAM: Int = 1;
+const FIONBIO: Int = 0x8004667E;
+const INVALID_SOCKET: Int = -1;
+
+const WSAEWOULDBLOCK: Int = 10035;
+const WSAEINPROGRESS: Int = 10036;
+const WSAEALREADY: Int = 10037;
+const WSAENOTSOCK: Int = 10038;
+const WSAEINVAL: Int = 10022;
+const WSAEMFILE: Int = 10024;
+const WSAENETDOWN: Int = 10050;
+const WSAENETUNREACH: Int = 10051;
+const WSAENETRESET: Int = 10052;
+const WSAECONNABORTED: Int = 10053;
+const WSAECONNRESET: Int = 10054;
+const WSAENOBUFS: Int = 10055;
+const WSAEISCONN: Int = 10056;
+const WSAENOTCONN: Int = 10057;
+const WSAESHUTDOWN: Int = 10058;
+const WSAETIMEDOUT: Int = 10060;
+const WSAECONNREFUSED: Int = 10061;
+const WSAEHOSTDOWN: Int = 10064;
+const WSAEHOSTUNREACH: Int = 10065;
+const WSAHOST_NOT_FOUND: Int = 11001;
+const WSATRY_AGAIN: Int = 11002;
+const WSANO_RECOVERY: Int = 11003;
+const WSANO_DATA: Int = 11004;
+
+const SSL_VERIFY_PEER: Int = 1;
+const SSL_CTRL_SET_TLSEXT_HOSTNAME: Int = 55;
+
+// ---- 内存与时间 ----
+
+pub fn alloc_zero(size: Int) -> Int {
+    if (size <= 0) {
+        return 0;
+    }
+    var heap: Int = 0;
+    var ptr: Int = 0;
+    unsafe {
+        heap = GetProcessHeap();
+        if (heap != 0) {
+            ptr = HeapAlloc(heap, 8, size);
+        }
+    };
+    return ptr;
+}
+
+pub fn free_mem(ptr: Int) -> Unit {
+    if (ptr == 0) {
+        return;
+    }
+    var heap: Int = 0;
+    unsafe {
+        heap = GetProcessHeap();
+        if (heap != 0) {
+            HeapFree(heap, 0, ptr);
+        }
+    };
+    return;
+}
+
+pub fn now_ms() -> Int {
+    var ticks: Int = 0;
+    unsafe {
+        ticks = GetTickCount64();
+    };
+    return ticks;
+}
+
+// ---- 错误消息 ----
+
+fn out_of_memory_message() -> String {
+    return common::error_message("out of memory", "native allocation failed");
+}
+
+fn tls_message(detail: String) -> String {
+    return common::error_message("tls", detail);
+}
+
+fn kind_of_os(code: Int) -> String {
+    if (code == WSAETIMEDOUT) {
+        return "timeout";
+    }
+    if (code == WSAEWOULDBLOCK || code == WSAEINPROGRESS || code == WSAEALREADY) {
+        return "would block";
+    }
+    if (code == WSAECONNREFUSED) {
+        return "connection refused";
+    }
+    if (code == WSAECONNRESET || code == WSAECONNABORTED || code == WSAENETRESET) {
+        return "connection reset";
+    }
+    if (code == WSAENOTCONN || code == WSAESHUTDOWN || code == WSAEISCONN) {
+        return "closed";
+    }
+    if (code == WSAENETUNREACH || code == WSAENETDOWN || code == WSAEHOSTUNREACH || code == WSAEHOSTDOWN) {
+        return "network unreachable";
+    }
+    if (code == WSAENOBUFS || code == WSAEMFILE) {
+        return "out of memory";
+    }
+    if (code == WSAEINVAL || code == WSAENOTSOCK) {
+        return "invalid argument";
+    }
+    if (code == WSAHOST_NOT_FOUND || code == WSANO_DATA || code == WSANO_RECOVERY) {
+        return "host not found";
+    }
+    if (code == WSATRY_AGAIN) {
+        return "temporary failure";
+    }
+    return "socket error";
+}
+
+fn map_os_error(context: String, code: Int) -> String {
+    return format("{}: {} failed (os={})", kind_of_os(code), context, code);
+}
+
+pub fn sock_last_error() -> Int {
+    var code: Int = 0;
+    unsafe {
+        code = WSAGetLastError();
+    };
+    return code;
+}
+
+pub fn sock_error_timed_out(code: Int) -> Bool {
+    return code == WSAETIMEDOUT || code == WSAEWOULDBLOCK;
+}
+
+pub fn sock_error_message(context: String, code: Int) -> String {
+    if (code == 0) {
+        return format("closed: {} failed (peer closed)", context);
+    }
+    return map_os_error(context, code);
+}
+
+// ---- 网络初始化与套接字 ----
+
+pub fn net_start() -> Result<Unit, Error> {
+    let data = alloc_zero(400);
+    if (data == 0) {
+        return err(Error::new(out_of_memory_message()));
+    }
+    var rc: Int = 0;
+    unsafe {
+        rc = WSAStartup(0x0202, data);
+    };
+    free_mem(data);
+    if (rc != 0) {
+        return err(Error::new(map_os_error("WSAStartup", rc)));
+    }
+    return ok(());
+}
+
+pub fn sock_close(sock: Int) -> Unit {
+    if (sock >= 0) {
+        unsafe {
+            closesocket(sock);
+        };
+    }
+    return;
+}
+
+fn set_blocking_mode(sock: Int, blocking: Bool) -> Result<Unit, Error> {
+    let arg = alloc_zero(4);
+    if (arg == 0) {
+        return err(Error::new(out_of_memory_message()));
+    }
+    var flag = 1;
+    if (blocking) {
+        flag = 0;
+    }
+    common::store_u32_le(arg, 0, flag);
+    var rc: Int = 0;
+    unsafe {
+        rc = ioctlsocket(sock, FIONBIO, arg);
+    };
+    free_mem(arg);
+    if (rc != 0) {
+        return err(Error::new(map_os_error("ioctlsocket", sock_last_error())));
+    }
+    return ok(());
+}
+
+fn set_blocking_quiet(sock: Int, blocking: Bool) -> Unit {
+    let r = set_blocking_mode(sock, blocking);
+    match (r) {
+        case ok(_) => {}
+        case err(_) => {}
+    }
+    return;
+}
+
+// 返回 1=就绪，0=超时，负数=-系统错误码。
+fn select_wait(sock: Int, want_read: Bool, timeout_ms: Int) -> Int {
+    let fds = alloc_zero(520);
+    let tv = alloc_zero(8);
+    if (fds == 0 || tv == 0) {
+        free_mem(fds);
+        free_mem(tv);
+        return 0 - WSAENOBUFS;
+    }
+    common::store_u32_le(fds, 0, 1);
+    common::store_i64_at(fds, 8, sock);
+    var wait_ms = timeout_ms;
+    if (wait_ms < 0) {
+        wait_ms = 0;
+    }
+    common::store_u32_le(tv, 0, wait_ms / 1000);
+    common::store_u32_le(tv, 4, (wait_ms % 1000) * 1000);
+    var rc: Int = 0;
+    if (want_read) {
+        unsafe {
+            rc = select(0, fds, 0, 0, tv);
+        };
+    } else {
+        unsafe {
+            rc = select(0, 0, fds, 0, tv);
+        };
+    }
+    var os_code: Int = 0;
+    if (rc < 0) {
+        os_code = sock_last_error();
+    }
+    free_mem(fds);
+    free_mem(tv);
+    if (rc > 0) {
+        return 1;
+    }
+    if (rc == 0) {
+        return 0;
+    }
+    if (os_code > 0) {
+        return 0 - os_code;
+    }
+    return 0 - 1;
+}
+
+pub fn sock_set_timeouts(sock: Int, timeout_ms: Int) -> Unit {
+    let buf = alloc_zero(4);
+    if (buf == 0) {
+        return;
+    }
+    var ms = 0;
+    if (timeout_ms > 0) {
+        ms = timeout_ms;
+    }
+    common::store_u32_le(buf, 0, ms);
+    unsafe {
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, buf, 4);
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, buf, 4);
+    };
+    free_mem(buf);
+    return;
+}
+
+fn connect_with_timeout(sock: Int, addr_ptr: Int, addr_len: Int, timeout_ms: Int) -> Result<Unit, Error> {
+    if (timeout_ms < 0) {
+        var rc: Int = 0;
+        unsafe {
+            rc = connect(sock, addr_ptr, addr_len);
+        };
+        if (rc == 0) {
+            return ok(());
+        }
+        return err(Error::new(map_os_error("connect", sock_last_error())));
+    }
+    set_blocking_mode(sock, false)?;
+    var rc: Int = 0;
+    unsafe {
+        rc = connect(sock, addr_ptr, addr_len);
+    };
+    if (rc == 0) {
+        set_blocking_quiet(sock, true);
+        return ok(());
+    }
+    let code = sock_last_error();
+    if (code != WSAEWOULDBLOCK && code != WSAEINPROGRESS) {
+        set_blocking_quiet(sock, true);
+        return err(Error::new(map_os_error("connect", code)));
+    }
+    let wait = select_wait(sock, false, timeout_ms);
+    if (wait == 0) {
+        set_blocking_quiet(sock, true);
+        return err(Error::new(common::timeout_message("connect")));
+    }
+    if (wait < 0) {
+        set_blocking_quiet(sock, true);
+        return err(Error::new(map_os_error("select", 0 - wait)));
+    }
+    let val = alloc_zero(4);
+    let lenbuf = alloc_zero(4);
+    if (val == 0 || lenbuf == 0) {
+        free_mem(val);
+        free_mem(lenbuf);
+        set_blocking_quiet(sock, true);
+        return err(Error::new(out_of_memory_message()));
+    }
+    common::store_u32_le(lenbuf, 0, 4);
+    var grc: Int = 0;
+    unsafe {
+        grc = getsockopt(sock, SOL_SOCKET, SO_ERROR, val, lenbuf);
+    };
+    var so_err: Int = 0;
+    if (grc == 0) {
+        so_err = common::load_u32_le(val, 0);
+    } else {
+        so_err = sock_last_error();
+    }
+    free_mem(val);
+    free_mem(lenbuf);
+    set_blocking_quiet(sock, true);
+    if (so_err != 0) {
+        return err(Error::new(map_os_error("connect", so_err)));
+    }
+    return ok(());
+}
+
+pub fn tcp_connect(host: String, port: Int, timeout_ms: Int) -> Result<Int, Error> {
+    net_start()?;
+    let host_text = host.trim();
+    let hints = alloc_zero(48);
+    let out = alloc_zero(8);
+    let service = alloc_zero(16);
+    var node = 0;
+    if (host_text.len() > 0) {
+        node = alloc_zero(host_text.len() + 1);
+    }
+    if (hints == 0 || out == 0 || service == 0 || (host_text.len() > 0 && node == 0)) {
+        free_mem(hints);
+        free_mem(out);
+        free_mem(service);
+        free_mem(node);
+        return err(Error::new(out_of_memory_message()));
+    }
+    common::store_u32_le(hints, 0, 0);
+    common::store_u32_le(hints, 4, 0);
+    common::store_u32_le(hints, 8, SOCK_STREAM);
+    common::store_u32_le(hints, 12, 0);
+    if (node != 0) {
+        common::write_cstr(node, host_text);
+    }
+    common::write_cstr(service, format("{}", port));
+    var rc: Int = 0;
+    unsafe {
+        rc = getaddrinfo(node, service, hints, out);
+    };
+    if (rc != 0) {
+        let msg = map_os_error("getaddrinfo", rc);
+        free_mem(hints);
+        free_mem(out);
+        free_mem(service);
+        free_mem(node);
+        return err(Error::new(msg));
+    }
+    let head = common::load_i64_at(out, 0);
+    var entry = head;
+    var last_err = common::error_message("host not found", "no usable address");
+    while (entry != 0) {
+        let fam = common::load_u32_le(entry, 4);
+        let stype = common::load_u32_le(entry, 8);
+        let proto = common::load_u32_le(entry, 12);
+        let addr_len = common::load_u32_le(entry, 16);
+        let addr_ptr = common::load_i64_at(entry, 32);
+        var sock: Int = 0;
+        unsafe {
+            sock = socket(fam, stype, proto);
+        };
+        if (sock != INVALID_SOCKET) {
+            let attempt = connect_with_timeout(sock, addr_ptr, addr_len, timeout_ms);
+            match (attempt) {
+                case ok(_) => {
+                    unsafe {
+                        freeaddrinfo(head);
+                    };
+                    free_mem(hints);
+                    free_mem(out);
+                    free_mem(service);
+                    free_mem(node);
+                    return ok(sock);
+                }
+                case err(e) => {
+                    last_err = e.message;
+                    sock_close(sock);
+                }
+            }
+        }
+        entry = common::load_i64_at(entry, 40);
+    }
+    unsafe {
+        freeaddrinfo(head);
+    };
+    free_mem(hints);
+    free_mem(out);
+    free_mem(service);
+    free_mem(node);
+    return err(Error::new(last_err));
+}
+
+// ---- OpenSSL 包装 ----
+
+pub fn ssl_clear_errors() -> Unit {
+    unsafe {
+        ERR_clear_error();
+    };
+    return;
+}
+
+pub fn ssl_last_error_text() -> String {
+    var code: Int = 0;
+    unsafe {
+        code = ERR_get_error();
+    };
+    if (code == 0) {
+        return "unknown ssl error";
+    }
+    let buf = alloc_zero(256);
+    if (buf == 0) {
+        return format("ssl error {}", code);
+    }
+    unsafe {
+        ERR_error_string_n(code, buf, 255);
+    };
+    let text = common::buffer_to_cstr_text(buf, 255);
+    free_mem(buf);
+    if (text.len() == 0) {
+        return format("ssl error {}", code);
+    }
+    return text;
+}
+
+fn try_load_verify_file(ctx: Int, path: String) -> Bool {
+    if (path.len() == 0) {
+        return false;
+    }
+    let file_cstr = alloc_zero(path.len() + 1);
+    if (file_cstr == 0) {
+        return false;
+    }
+    common::write_cstr(file_cstr, path);
+    var rc: Int = 0;
+    unsafe {
+        rc = SSL_CTX_load_verify_locations(ctx, file_cstr, 0);
+    };
+    free_mem(file_cstr);
+    return rc == 1;
+}
+
+fn last_sep_index(path: String) -> Int {
+    var i = 0;
+    var last = -1;
+    while (i < path.len()) {
+        if (string::byte_at(path, i) == 92 || string::byte_at(path, i) == 47) {
+            last = i;
+        }
+        i += 1;
+    }
+    return last;
+}
+
+// 返回 libssl-3-x64.dll 所在目录（不含尾部斜杠）；失败返回空串。
+fn ssl_module_dir() -> String {
+    let name = alloc_zero(32);
+    if (name == 0) {
+        return "";
+    }
+    common::write_cstr(name, "libssl-3-x64.dll");
+    var module_handle: Int = 0;
+    unsafe {
+        module_handle = GetModuleHandleA(name);
+    };
+    free_mem(name);
+    if (module_handle == 0) {
+        return "";
+    }
+    let buf = alloc_zero(520);
+    if (buf == 0) {
+        return "";
+    }
+    var size: Int = 0;
+    unsafe {
+        size = GetModuleFileNameA(module_handle, buf, 519);
+    };
+    var full = "";
+    if (size > 0) {
+        full = common::buffer_to_cstr_text(buf, size);
+    }
+    free_mem(buf);
+    if (full.len() == 0) {
+        return "";
+    }
+    let sep = last_sep_index(full);
+    if (sep <= 0) {
+        return "";
+    }
+    return string::byte_slice(full, 0, sep);
+}
+
+fn load_ca_store(ctx: Int) -> Result<Unit, Error> {
+    var loaded = false;
+    var default_rc: Int = 0;
+    unsafe {
+        default_rc = SSL_CTX_set_default_verify_paths(ctx);
+    };
+    if (default_rc == 1) {
+        loaded = true;
+    }
+    match (cli::env("SSL_CERT_FILE")) {
+        case some(value) => {
+            if (try_load_verify_file(ctx, value.trim())) {
+                loaded = true;
+            }
+        }
+        case none => {}
+    }
+    let module_dir = ssl_module_dir();
+    if (module_dir.len() > 0) {
+        if (try_load_verify_file(ctx, module_dir + r"\..\etc\ssl\cert.pem")) {
+            loaded = true;
+        }
+        if (try_load_verify_file(ctx, module_dir + r"\..\etc\ssl\certs\ca-bundle.crt")) {
+            loaded = true;
+        }
+        if (try_load_verify_file(ctx, module_dir + r"\..\ssl\certs\ca-bundle.crt")) {
+            loaded = true;
+        }
+        if (try_load_verify_file(ctx, module_dir + r"\..\ssl\cert.pem")) {
+            loaded = true;
+        }
+        if (try_load_verify_file(ctx, module_dir + r"\cert.pem")) {
+            loaded = true;
+        }
+    }
+    if (try_load_verify_file(ctx, r"C:\Program Files\Git\mingw64\etc\ssl\cert.pem")) {
+        loaded = true;
+    }
+    if (try_load_verify_file(ctx, r"C:\Program Files\Git\mingw64\etc\ssl\certs\ca-bundle.crt")) {
+        loaded = true;
+    }
+    if (!loaded) {
+        return err(Error::new(tls_message("no CA certificate store found")));
+    }
+    return ok(());
+}
+
+pub fn ssl_ctx_new() -> Result<Int, Error> {
+    ssl_clear_errors();
+    var method: Int = 0;
+    unsafe {
+        method = TLS_client_method();
+    };
+    if (method == 0) {
+        return err(Error::new(tls_message("TLS client method unavailable")));
+    }
+    var ctx: Int = 0;
+    unsafe {
+        ctx = SSL_CTX_new(method);
+    };
+    if (ctx == 0) {
+        return err(Error::new(tls_message("ssl context init failed: " + ssl_last_error_text())));
+    }
+    let ca = load_ca_store(ctx);
+    match (ca) {
+        case ok(_) => {}
+        case err(e) => {
+            unsafe {
+                SSL_CTX_free(ctx);
+            };
+            return err(e);
+        }
+    }
+    unsafe {
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, 0);
+    };
+    return ok(ctx);
+}
+
+pub fn ssl_ctx_free(ctx: Int) -> Unit {
+    if (ctx != 0) {
+        unsafe {
+            SSL_CTX_free(ctx);
+        };
+    }
+    return;
+}
+
+pub fn ssl_new_verified(ctx: Int, sock: Int, host: String) -> Result<Int, Error> {
+    ssl_clear_errors();
+    var ssl: Int = 0;
+    unsafe {
+        ssl = SSL_new(ctx);
+    };
+    if (ssl == 0) {
+        return err(Error::new(tls_message("ssl session init failed: " + ssl_last_error_text())));
+    }
+    var fd_rc: Int = 0;
+    unsafe {
+        fd_rc = SSL_set_fd(ssl, sock);
+    };
+    if (fd_rc != 1) {
+        unsafe {
+            SSL_free(ssl);
+        };
+        return err(Error::new(tls_message("failed to bind socket to ssl session")));
+    }
+    let host_text = host.trim();
+    let host_cstr = alloc_zero(host_text.len() + 1);
+    if (host_cstr == 0) {
+        unsafe {
+            SSL_free(ssl);
+        };
+        return err(Error::new(out_of_memory_message()));
+    }
+    common::write_cstr(host_cstr, host_text);
+    if (common::is_ip_literal(host_text)) {
+        var param: Int = 0;
+        unsafe {
+            param = SSL_get0_param(ssl);
+        };
+        var ip_rc: Int = 0;
+        if (param != 0) {
+            unsafe {
+                ip_rc = X509_VERIFY_PARAM_set1_ip_asc(param, host_cstr);
+            };
+        }
+        free_mem(host_cstr);
+        if (ip_rc != 1) {
+            unsafe {
+                SSL_free(ssl);
+            };
+            return err(Error::new(tls_message("failed to set verification ip")));
+        }
+    } else {
+        var host_rc: Int = 0;
+        unsafe {
+            host_rc = SSL_set1_host(ssl, host_cstr);
+        };
+        var sni_rc: Int = 0;
+        if (host_rc == 1) {
+            unsafe {
+                sni_rc = SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, host_cstr);
+            };
+        }
+        free_mem(host_cstr);
+        if (host_rc != 1 || sni_rc != 1) {
+            unsafe {
+                SSL_free(ssl);
+            };
+            return err(Error::new(tls_message("failed to configure hostname verification")));
+        }
+    }
+    return ok(ssl);
+}
+
+pub fn ssl_free(ssl: Int) -> Unit {
+    if (ssl != 0) {
+        unsafe {
+            SSL_free(ssl);
+        };
+    }
+    return;
+}
+
+pub fn ssl_connect(ssl: Int) -> Int {
+    var rc: Int = 0;
+    unsafe {
+        rc = SSL_connect(ssl);
+    };
+    return rc;
+}
+
+pub fn ssl_read(ssl: Int, buffer: Int, len: Int) -> Int {
+    var rc: Int = 0;
+    unsafe {
+        rc = SSL_read(ssl, buffer, len);
+    };
+    return rc;
+}
+
+pub fn ssl_write(ssl: Int, buffer: Int, len: Int) -> Int {
+    var rc: Int = 0;
+    unsafe {
+        rc = SSL_write(ssl, buffer, len);
+    };
+    return rc;
+}
+
+pub fn ssl_get_error(ssl: Int, ret: Int) -> Int {
+    var code: Int = 0;
+    unsafe {
+        code = SSL_get_error(ssl, ret);
+    };
+    return code;
+}
+
+pub fn ssl_shutdown(ssl: Int) -> Unit {
+    if (ssl != 0) {
+        unsafe {
+            SSL_shutdown(ssl);
+        };
+    }
+    return;
+}

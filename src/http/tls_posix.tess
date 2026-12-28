@@ -1,0 +1,737 @@
+// Tess.Http TLS — Linux x86-64（POSIX / glibc）后端（libc + OpenSSL 3）
+//
+// 运行时依赖：libssl.so.3、libcrypto.so.3。
+// 与 tls_win.tess 保持完全一致的公开 API；POSIX 构建时由 build.ps1 在暂存目录
+// 用本文件替换 tls_win.tess 后编译（源码默认后端为 tls_win.tess）。
+// 注意：本后端按 Linux x86-64 / glibc 结构布局与 ABI 编写，在 Windows 宿主上无法实测。
+
+import std::cli;
+import std::string;
+import "tls_common.tess" as common;
+
+// ---- libc（Linux 默认 extern 库为 libc.so.6） ----
+extern fn malloc(size: Int) -> Int;
+extern fn free(pointer: Int) -> Unit;
+extern fn __errno_location() -> Int;
+extern fn clock_gettime(clock_id: Int, time_spec: Int) -> Int;
+extern fn signal(signum: Int, handler: Int) -> Int;
+
+extern fn socket(family: Int, kind: Int, protocol: Int) -> Int;
+extern fn connect(sock: Int, address: Int, address_len: Int) -> Int;
+extern fn ioctl(sock: Int, request: Int, arg: Int) -> Int;
+extern fn setsockopt(sock: Int, level: Int, name: Int, value: Int, value_len: Int) -> Int;
+extern fn getsockopt(sock: Int, level: Int, name: Int, value: Int, value_len: Int) -> Int;
+extern fn close(sock: Int) -> Int;
+extern fn poll(fds: Int, nfds: Int, timeout_ms: Int) -> Int;
+extern fn getaddrinfo(node: Int, service: Int, hints: Int, result: Int) -> Int;
+extern fn freeaddrinfo(info: Int) -> Unit;
+
+// ---- OpenSSL 3（libssl） ----
+extern "libssl.so.3" fn TLS_client_method() -> Int;
+extern "libssl.so.3" fn SSL_CTX_new(method: Int) -> Int;
+extern "libssl.so.3" fn SSL_CTX_free(ctx: Int) -> Unit;
+extern "libssl.so.3" fn SSL_CTX_set_default_verify_paths(ctx: Int) -> Int;
+extern "libssl.so.3" fn SSL_CTX_load_verify_locations(ctx: Int, file: Int, path: Int) -> Int;
+extern "libssl.so.3" fn SSL_CTX_set_verify(ctx: Int, mode: Int, callback: Int) -> Unit;
+extern "libssl.so.3" fn SSL_new(ctx: Int) -> Int;
+extern "libssl.so.3" fn SSL_free(ssl: Int) -> Unit;
+extern "libssl.so.3" fn SSL_set_fd(ssl: Int, fd: Int) -> Int;
+extern "libssl.so.3" fn SSL_set1_host(ssl: Int, host: Int) -> Int;
+extern "libssl.so.3" fn SSL_ctrl(ssl: Int, cmd: Int, larg: Int, parg: Int) -> Int;
+extern "libssl.so.3" fn SSL_get0_param(ssl: Int) -> Int;
+extern "libssl.so.3" fn SSL_connect(ssl: Int) -> Int;
+extern "libssl.so.3" fn SSL_read(ssl: Int, buffer: Int, num: Int) -> Int;
+extern "libssl.so.3" fn SSL_write(ssl: Int, buffer: Int, num: Int) -> Int;
+extern "libssl.so.3" fn SSL_get_error(ssl: Int, ret: Int) -> Int;
+extern "libssl.so.3" fn SSL_shutdown(ssl: Int) -> Int;
+
+// ---- OpenSSL 3（libcrypto） ----
+extern "libcrypto.so.3" fn ERR_get_error() -> Int;
+extern "libcrypto.so.3" fn ERR_error_string_n(code: Int, buffer: Int, len: Int) -> Unit;
+extern "libcrypto.so.3" fn ERR_clear_error() -> Unit;
+extern "libcrypto.so.3" fn X509_VERIFY_PARAM_set1_ip_asc(param: Int, ip: Int) -> Int;
+
+// ---- 常量（Linux x86-64 / glibc） ----
+const SOL_SOCKET: Int = 1;
+const SO_ERROR: Int = 4;
+const SO_RCVTIMEO: Int = 20;
+const SO_SNDTIMEO: Int = 21;
+const SOCK_STREAM: Int = 1;
+const FIONBIO: Int = 0x5421;
+const POLLIN: Int = 1;
+const POLLOUT: Int = 4;
+const CLOCK_MONOTONIC: Int = 1;
+const SIGPIPE: Int = 13;
+const SIG_IGN: Int = 1;
+
+const EPERM: Int = 1;
+const EINTR: Int = 4;
+const EBADF: Int = 9;
+const EAGAIN: Int = 11;
+const ENOMEM: Int = 12;
+const EACCES: Int = 13;
+const EFAULT: Int = 14;
+const EINVAL: Int = 22;
+const EMFILE: Int = 24;
+const EPIPE: Int = 32;
+const ENOTSOCK: Int = 88;
+const EDESTADDRREQ: Int = 89;
+const EPROTOTYPE: Int = 91;
+const ENOPROTOOPT: Int = 92;
+const EPROTONOSUPPORT: Int = 93;
+const EOPNOTSUPP: Int = 95;
+const EAFNOSUPPORT: Int = 97;
+const EADDRNOTAVAIL: Int = 99;
+const ENETDOWN: Int = 100;
+const ENETUNREACH: Int = 101;
+const ENETRESET: Int = 102;
+const ECONNABORTED: Int = 103;
+const ECONNRESET: Int = 104;
+const ENOBUFS: Int = 105;
+const EISCONN: Int = 106;
+const ENOTCONN: Int = 107;
+const ESHUTDOWN: Int = 108;
+const ETIMEDOUT: Int = 110;
+const ECONNREFUSED: Int = 111;
+const EHOSTDOWN: Int = 112;
+const EHOSTUNREACH: Int = 113;
+const EALREADY: Int = 114;
+const EINPROGRESS: Int = 115;
+
+const EAI_BADFLAGS: Int = 0 - 1;
+const EAI_NONAME: Int = 0 - 2;
+const EAI_AGAIN: Int = 0 - 3;
+const EAI_FAIL: Int = 0 - 4;
+const EAI_NODATA: Int = 0 - 5;
+const EAI_FAMILY: Int = 0 - 6;
+const EAI_SOCKTYPE: Int = 0 - 7;
+const EAI_SERVICE: Int = 0 - 8;
+const EAI_ADDRFAMILY: Int = 0 - 9;
+const EAI_MEMORY: Int = 0 - 10;
+const EAI_SYSTEM: Int = 0 - 11;
+
+const SSL_VERIFY_PEER: Int = 1;
+const SSL_CTRL_SET_TLSEXT_HOSTNAME: Int = 55;
+
+// ---- 内存与时间 ----
+
+pub fn alloc_zero(size: Int) -> Int {
+    if (size <= 0) {
+        return 0;
+    }
+    var ptr: Int = 0;
+    unsafe {
+        ptr = malloc(size);
+    };
+    if (ptr != 0) {
+        unsafe {
+            memset(ptr, 0, size);
+        };
+    }
+    return ptr;
+}
+
+pub fn free_mem(ptr: Int) -> Unit {
+    if (ptr == 0) {
+        return;
+    }
+    unsafe {
+        free(ptr);
+    };
+    return;
+}
+
+pub fn now_ms() -> Int {
+    let ts = alloc_zero(16);
+    if (ts == 0) {
+        return 0;
+    }
+    var rc: Int = 0;
+    unsafe {
+        rc = clock_gettime(CLOCK_MONOTONIC, ts);
+    };
+    var ms: Int = 0;
+    if (rc == 0) {
+        ms = common::load_i64_at(ts, 0) * 1000 + common::load_i64_at(ts, 8) / 1000000;
+    }
+    free_mem(ts);
+    return ms;
+}
+
+// ---- 错误消息 ----
+
+fn out_of_memory_message() -> String {
+    return common::error_message("out of memory", "native allocation failed");
+}
+
+fn tls_message(detail: String) -> String {
+    return common::error_message("tls", detail);
+}
+
+fn last_errno() -> Int {
+    var ptr: Int = 0;
+    unsafe {
+        ptr = __errno_location();
+    };
+    if (ptr == 0) {
+        return 0;
+    }
+    return common::load_u32_le(ptr, 0);
+}
+
+fn kind_of_errno(code: Int) -> String {
+    if (code == ETIMEDOUT) {
+        return "timeout";
+    }
+    if (code == EAGAIN || code == EINPROGRESS || code == EALREADY) {
+        return "would block";
+    }
+    if (code == ECONNREFUSED) {
+        return "connection refused";
+    }
+    if (code == ECONNRESET || code == ECONNABORTED || code == ENETRESET || code == EPIPE) {
+        return "connection reset";
+    }
+    if (code == ENOTCONN || code == ESHUTDOWN || code == EISCONN || code == EBADF) {
+        return "closed";
+    }
+    if (code == EACCES || code == EPERM) {
+        return "permission denied";
+    }
+    if (code == ENETUNREACH || code == ENETDOWN || code == EHOSTUNREACH || code == EHOSTDOWN) {
+        return "network unreachable";
+    }
+    if (code == ENOMEM || code == ENOBUFS || code == EMFILE) {
+        return "out of memory";
+    }
+    if (code == EINVAL || code == EFAULT || code == EDESTADDRREQ || code == EPROTOTYPE || code == EPROTONOSUPPORT || code == EOPNOTSUPP || code == ENOTSOCK || code == EAFNOSUPPORT || code == ENOPROTOOPT) {
+        return "invalid argument";
+    }
+    if (code == EINTR) {
+        return "interrupted";
+    }
+    return "socket error";
+}
+
+fn map_errno(context: String, code: Int) -> String {
+    return format("{}: {} failed (errno={})", kind_of_errno(code), context, code);
+}
+
+fn map_eai(context: String, code: Int) -> String {
+    if (code == EAI_SYSTEM) {
+        let os_code = last_errno();
+        if (os_code > 0) {
+            return map_errno(context, os_code);
+        }
+        return format("socket error: {} failed (eai={})", context, code);
+    }
+    if (code == EAI_AGAIN) {
+        return format("temporary failure: {} failed (eai={})", context, code);
+    }
+    if (code == EAI_MEMORY) {
+        return format("out of memory: {} failed (eai={})", context, code);
+    }
+    if (code == EAI_BADFLAGS || code == EAI_FAMILY || code == EAI_SOCKTYPE || code == EAI_SERVICE) {
+        return format("invalid argument: {} failed (eai={})", context, code);
+    }
+    if (code == EAI_NONAME || code == EAI_NODATA || code == EAI_FAIL || code == EAI_ADDRFAMILY) {
+        return format("host not found: {} failed (eai={})", context, code);
+    }
+    return format("socket error: {} failed (eai={})", context, code);
+}
+
+pub fn sock_last_error() -> Int {
+    return last_errno();
+}
+
+pub fn sock_error_timed_out(code: Int) -> Bool {
+    return code == ETIMEDOUT || code == EAGAIN;
+}
+
+pub fn sock_error_message(context: String, code: Int) -> String {
+    if (code == 0) {
+        return format("closed: {} failed (peer closed)", context);
+    }
+    return map_errno(context, code);
+}
+
+// ---- 网络初始化与套接字 ----
+
+pub fn net_start() -> Result<Unit, Error> {
+    unsafe {
+        signal(SIGPIPE, SIG_IGN);
+    };
+    return ok(());
+}
+
+pub fn sock_close(sock: Int) -> Unit {
+    if (sock >= 0) {
+        unsafe {
+            close(sock);
+        };
+    }
+    return;
+}
+
+fn set_blocking_mode(sock: Int, blocking: Bool) -> Result<Unit, Error> {
+    let arg = alloc_zero(4);
+    if (arg == 0) {
+        return err(Error::new(out_of_memory_message()));
+    }
+    var flag = 1;
+    if (blocking) {
+        flag = 0;
+    }
+    common::store_u32_le(arg, 0, flag);
+    var rc: Int = 0;
+    unsafe {
+        rc = ioctl(sock, FIONBIO, arg);
+    };
+    free_mem(arg);
+    if (rc != 0) {
+        return err(Error::new(map_errno("ioctl", last_errno())));
+    }
+    return ok(());
+}
+
+fn set_blocking_quiet(sock: Int, blocking: Bool) -> Unit {
+    let r = set_blocking_mode(sock, blocking);
+    match (r) {
+        case ok(_) => {}
+        case err(_) => {}
+    }
+    return;
+}
+
+// 返回 1=就绪，0=超时，负数=-errno。
+fn poll_wait(sock: Int, want_read: Bool, timeout_ms: Int) -> Int {
+    let pfd = alloc_zero(8);
+    if (pfd == 0) {
+        return 0 - ENOMEM;
+    }
+    common::store_u32_le(pfd, 0, sock);
+    var events: Int = POLLOUT;
+    if (want_read) {
+        events = POLLIN;
+    }
+    common::store_u16_le(pfd, 4, events);
+    var rc: Int = 0;
+    unsafe {
+        rc = poll(pfd, 1, timeout_ms);
+    };
+    if (rc < 0) {
+        let code = last_errno();
+        free_mem(pfd);
+        if (code > 0) {
+            return 0 - code;
+        }
+        return 0 - 1;
+    }
+    free_mem(pfd);
+    if (rc == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+pub fn sock_set_timeouts(sock: Int, timeout_ms: Int) -> Unit {
+    let tv = alloc_zero(16);
+    if (tv == 0) {
+        return;
+    }
+    var ms = 0;
+    if (timeout_ms > 0) {
+        ms = timeout_ms;
+    }
+    common::store_i64_at(tv, 0, ms / 1000);
+    common::store_i64_at(tv, 8, (ms % 1000) * 1000);
+    unsafe {
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, tv, 16);
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, tv, 16);
+    };
+    free_mem(tv);
+    return;
+}
+
+fn connect_with_timeout(sock: Int, addr_ptr: Int, addr_len: Int, timeout_ms: Int) -> Result<Unit, Error> {
+    if (timeout_ms < 0) {
+        var rc: Int = 0;
+        unsafe {
+            rc = connect(sock, addr_ptr, addr_len);
+        };
+        if (rc == 0) {
+            return ok(());
+        }
+        return err(Error::new(map_errno("connect", last_errno())));
+    }
+    set_blocking_mode(sock, false)?;
+    var rc: Int = 0;
+    unsafe {
+        rc = connect(sock, addr_ptr, addr_len);
+    };
+    if (rc == 0) {
+        set_blocking_quiet(sock, true);
+        return ok(());
+    }
+    let code = last_errno();
+    if (code != EINPROGRESS && code != EAGAIN && code != EALREADY) {
+        set_blocking_quiet(sock, true);
+        return err(Error::new(map_errno("connect", code)));
+    }
+    let wait = poll_wait(sock, false, timeout_ms);
+    if (wait == 0) {
+        set_blocking_quiet(sock, true);
+        return err(Error::new(common::timeout_message("connect")));
+    }
+    if (wait < 0) {
+        set_blocking_quiet(sock, true);
+        return err(Error::new(map_errno("poll", 0 - wait)));
+    }
+    let val = alloc_zero(4);
+    let lenbuf = alloc_zero(4);
+    if (val == 0 || lenbuf == 0) {
+        free_mem(val);
+        free_mem(lenbuf);
+        set_blocking_quiet(sock, true);
+        return err(Error::new(out_of_memory_message()));
+    }
+    common::store_u32_le(lenbuf, 0, 4);
+    var grc: Int = 0;
+    unsafe {
+        grc = getsockopt(sock, SOL_SOCKET, SO_ERROR, val, lenbuf);
+    };
+    var so_err: Int = 0;
+    if (grc == 0) {
+        so_err = common::load_u32_le(val, 0);
+    } else {
+        so_err = last_errno();
+    }
+    free_mem(val);
+    free_mem(lenbuf);
+    set_blocking_quiet(sock, true);
+    if (so_err != 0) {
+        return err(Error::new(map_errno("connect", so_err)));
+    }
+    return ok(());
+}
+
+pub fn tcp_connect(host: String, port: Int, timeout_ms: Int) -> Result<Int, Error> {
+    net_start()?;
+    let host_text = host.trim();
+    let hints = alloc_zero(48);
+    let out = alloc_zero(8);
+    let service = alloc_zero(16);
+    var node = 0;
+    if (host_text.len() > 0) {
+        node = alloc_zero(host_text.len() + 1);
+    }
+    if (hints == 0 || out == 0 || service == 0 || (host_text.len() > 0 && node == 0)) {
+        free_mem(hints);
+        free_mem(out);
+        free_mem(service);
+        free_mem(node);
+        return err(Error::new(out_of_memory_message()));
+    }
+    common::store_u32_le(hints, 0, 0);
+    common::store_u32_le(hints, 4, 0);
+    common::store_u32_le(hints, 8, SOCK_STREAM);
+    common::store_u32_le(hints, 12, 0);
+    if (node != 0) {
+        common::write_cstr(node, host_text);
+    }
+    common::write_cstr(service, format("{}", port));
+    var rc: Int = 0;
+    unsafe {
+        rc = getaddrinfo(node, service, hints, out);
+    };
+    if (rc != 0) {
+        let msg = map_eai("getaddrinfo", rc);
+        free_mem(hints);
+        free_mem(out);
+        free_mem(service);
+        free_mem(node);
+        return err(Error::new(msg));
+    }
+    let head = common::load_i64_at(out, 0);
+    var entry = head;
+    var last_err = common::error_message("host not found", "no usable address");
+    while (entry != 0) {
+        let fam = common::load_u32_le(entry, 4);
+        let stype = common::load_u32_le(entry, 8);
+        let proto = common::load_u32_le(entry, 12);
+        let addr_len = common::load_u32_le(entry, 16);
+        let addr_ptr = common::load_i64_at(entry, 24);
+        var sock: Int = 0;
+        unsafe {
+            sock = socket(fam, stype, proto);
+        };
+        if (sock >= 0) {
+            let attempt = connect_with_timeout(sock, addr_ptr, addr_len, timeout_ms);
+            match (attempt) {
+                case ok(_) => {
+                    unsafe {
+                        freeaddrinfo(head);
+                    };
+                    free_mem(hints);
+                    free_mem(out);
+                    free_mem(service);
+                    free_mem(node);
+                    return ok(sock);
+                }
+                case err(e) => {
+                    last_err = e.message;
+                    sock_close(sock);
+                }
+            }
+        }
+        entry = common::load_i64_at(entry, 40);
+    }
+    unsafe {
+        freeaddrinfo(head);
+    };
+    free_mem(hints);
+    free_mem(out);
+    free_mem(service);
+    free_mem(node);
+    return err(Error::new(last_err));
+}
+
+// ---- OpenSSL 包装 ----
+
+pub fn ssl_clear_errors() -> Unit {
+    unsafe {
+        ERR_clear_error();
+    };
+    return;
+}
+
+pub fn ssl_last_error_text() -> String {
+    var code: Int = 0;
+    unsafe {
+        code = ERR_get_error();
+    };
+    if (code == 0) {
+        return "unknown ssl error";
+    }
+    let buf = alloc_zero(256);
+    if (buf == 0) {
+        return format("ssl error {}", code);
+    }
+    unsafe {
+        ERR_error_string_n(code, buf, 255);
+    };
+    let text = common::buffer_to_cstr_text(buf, 255);
+    free_mem(buf);
+    if (text.len() == 0) {
+        return format("ssl error {}", code);
+    }
+    return text;
+}
+
+fn try_load_verify_file(ctx: Int, path: String) -> Bool {
+    if (path.len() == 0) {
+        return false;
+    }
+    let file_cstr = alloc_zero(path.len() + 1);
+    if (file_cstr == 0) {
+        return false;
+    }
+    common::write_cstr(file_cstr, path);
+    var rc: Int = 0;
+    unsafe {
+        rc = SSL_CTX_load_verify_locations(ctx, file_cstr, 0);
+    };
+    free_mem(file_cstr);
+    return rc == 1;
+}
+
+fn load_ca_store(ctx: Int) -> Result<Unit, Error> {
+    var loaded = false;
+    var default_rc: Int = 0;
+    unsafe {
+        default_rc = SSL_CTX_set_default_verify_paths(ctx);
+    };
+    if (default_rc == 1) {
+        loaded = true;
+    }
+    match (cli::env("SSL_CERT_FILE")) {
+        case some(value) => {
+            if (try_load_verify_file(ctx, value.trim())) {
+                loaded = true;
+            }
+        }
+        case none => {}
+    }
+    if (try_load_verify_file(ctx, "/etc/ssl/certs/ca-certificates.crt")) {
+        loaded = true;
+    }
+    if (try_load_verify_file(ctx, "/etc/pki/tls/certs/ca-bundle.crt")) {
+        loaded = true;
+    }
+    if (try_load_verify_file(ctx, "/etc/ssl/cert.pem")) {
+        loaded = true;
+    }
+    if (!loaded) {
+        return err(Error::new(tls_message("no CA certificate store found")));
+    }
+    return ok(());
+}
+
+pub fn ssl_ctx_new() -> Result<Int, Error> {
+    ssl_clear_errors();
+    var method: Int = 0;
+    unsafe {
+        method = TLS_client_method();
+    };
+    if (method == 0) {
+        return err(Error::new(tls_message("TLS client method unavailable")));
+    }
+    var ctx: Int = 0;
+    unsafe {
+        ctx = SSL_CTX_new(method);
+    };
+    if (ctx == 0) {
+        return err(Error::new(tls_message("ssl context init failed: " + ssl_last_error_text())));
+    }
+    let ca = load_ca_store(ctx);
+    match (ca) {
+        case ok(_) => {}
+        case err(e) => {
+            unsafe {
+                SSL_CTX_free(ctx);
+            };
+            return err(e);
+        }
+    }
+    unsafe {
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, 0);
+    };
+    return ok(ctx);
+}
+
+pub fn ssl_ctx_free(ctx: Int) -> Unit {
+    if (ctx != 0) {
+        unsafe {
+            SSL_CTX_free(ctx);
+        };
+    }
+    return;
+}
+
+pub fn ssl_new_verified(ctx: Int, sock: Int, host: String) -> Result<Int, Error> {
+    ssl_clear_errors();
+    var ssl: Int = 0;
+    unsafe {
+        ssl = SSL_new(ctx);
+    };
+    if (ssl == 0) {
+        return err(Error::new(tls_message("ssl session init failed: " + ssl_last_error_text())));
+    }
+    var fd_rc: Int = 0;
+    unsafe {
+        fd_rc = SSL_set_fd(ssl, sock);
+    };
+    if (fd_rc != 1) {
+        unsafe {
+            SSL_free(ssl);
+        };
+        return err(Error::new(tls_message("failed to bind socket to ssl session")));
+    }
+    let host_text = host.trim();
+    let host_cstr = alloc_zero(host_text.len() + 1);
+    if (host_cstr == 0) {
+        unsafe {
+            SSL_free(ssl);
+        };
+        return err(Error::new(out_of_memory_message()));
+    }
+    common::write_cstr(host_cstr, host_text);
+    if (common::is_ip_literal(host_text)) {
+        var param: Int = 0;
+        unsafe {
+            param = SSL_get0_param(ssl);
+        };
+        var ip_rc: Int = 0;
+        if (param != 0) {
+            unsafe {
+                ip_rc = X509_VERIFY_PARAM_set1_ip_asc(param, host_cstr);
+            };
+        }
+        free_mem(host_cstr);
+        if (ip_rc != 1) {
+            unsafe {
+                SSL_free(ssl);
+            };
+            return err(Error::new(tls_message("failed to set verification ip")));
+        }
+    } else {
+        var host_rc: Int = 0;
+        unsafe {
+            host_rc = SSL_set1_host(ssl, host_cstr);
+        };
+        var sni_rc: Int = 0;
+        if (host_rc == 1) {
+            unsafe {
+                sni_rc = SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, host_cstr);
+            };
+        }
+        free_mem(host_cstr);
+        if (host_rc != 1 || sni_rc != 1) {
+            unsafe {
+                SSL_free(ssl);
+            };
+            return err(Error::new(tls_message("failed to configure hostname verification")));
+        }
+    }
+    return ok(ssl);
+}
+
+pub fn ssl_free(ssl: Int) -> Unit {
+    if (ssl != 0) {
+        unsafe {
+            SSL_free(ssl);
+        };
+    }
+    return;
+}
+
+pub fn ssl_connect(ssl: Int) -> Int {
+    var rc: Int = 0;
+    unsafe {
+        rc = SSL_connect(ssl);
+    };
+    return rc;
+}
+
+pub fn ssl_read(ssl: Int, buffer: Int, len: Int) -> Int {
+    var rc: Int = 0;
+    unsafe {
+        rc = SSL_read(ssl, buffer, len);
+    };
+    return rc;
+}
+
+pub fn ssl_write(ssl: Int, buffer: Int, len: Int) -> Int {
+    var rc: Int = 0;
+    unsafe {
+        rc = SSL_write(ssl, buffer, len);
+    };
+    return rc;
+}
+
+pub fn ssl_get_error(ssl: Int, ret: Int) -> Int {
+    var code: Int = 0;
+    unsafe {
+        code = SSL_get_error(ssl, ret);
+    };
+    return code;
+}
+
+pub fn ssl_shutdown(ssl: Int) -> Unit {
+    if (ssl != 0) {
+        unsafe {
+            SSL_shutdown(ssl);
+        };
+    }
+    return;
+}

@@ -1,10 +1,11 @@
 // Tess.Http HTTP 插件示例项目（独立 L2 插件宿主，单入口 + 子命令）
-// 运行（在 examples 目录下，需先生成同目录的 tess.http.0.1.0.tlb）：
+// 运行（在 examples 目录下，需先生成 examples/libs/tess.http.0.2.0.tlb）：
 //   tessc run src/main.tess -- url-encode "a b"
 //   tessc run src/main.tess -- url-decode "a%20b"
 //   tessc run src/main.tess -- parse-url "http://example.com:8080/a?x=1"
 //   tessc run src/main.tess -- status 200
 //   tessc run src/main.tess -- get http://127.0.0.1:8080/ [timeout_ms]
+//   tessc run src/main.tess -- get https://example.com/ [timeout_ms]
 //   tessc run src/main.tess -- serve [port]
 //   tessc run src/main.tess -- demo
 
@@ -17,7 +18,8 @@ fn print_usage() -> Unit {
     eprintln("  url-decode <text>                 URL percent-decode text");
     eprintln("  parse-url <url>                   Parse URL components");
     eprintln("  status <code>                     Print status reason phrase and class");
-    eprintln("  get <url> [timeout_ms]            Send HTTP GET request and print response");
+    eprintln("  get <url> [timeout_ms]            Send HTTP(S) GET request and print response");
+    eprintln("  https-get <url> [timeout_ms]      Alias of get for HTTPS URLs");
     eprintln("  serve [port]                      Start a minimal HTTP echo server (default 8080)");
     eprintln("  demo                              Run a self-contained loopback demo");
     return;
@@ -246,7 +248,7 @@ fn main() -> Result<Unit, Error> {
     if (command == "status") {
         return cmd_status(args);
     }
-    if (command == "get") {
+    if (command == "get" || command == "https-get") {
         return cmd_get(args);
     }
     if (command == "serve") {

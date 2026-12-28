@@ -1,13 +1,15 @@
-// Tess.Http 客户端模块（基于 Tess.Net 流 API）
+// Tess.Http 客户端模块（基于 Tess.Net 流 API 与 TLS 流模块）
 //
-// 依赖：plugin::tess_net（libs/tess.net.0.1.0.tlb，export = "static"）。
-// 提供 HTTP/1.1 明文客户端：
-// - 低层：impl_connect / impl_send_request / impl_read_response / impl_close；
-// - 单次请求：impl_request / impl_request_bytes / impl_request_url；
+// 依赖：plugin::tess_net（libs/tess.net.0.1.0.tlb，export = "static"）与 tls.tess。
+// 提供 HTTP/1.1 客户端：
+// - 低层（明文 TCP）：impl_connect / impl_send_request / impl_read_response / impl_close；
+// - 单次请求：impl_request / impl_request_bytes / impl_request_url（http 明文与 https TLS）；
 // - 便捷函数：impl_get / impl_post / impl_put / impl_patch / impl_delete / impl_head。
-// 不支持 TLS：https 与其它非 http 协议返回 unsupported scheme 错误。
+// https 使用 tls.tess（OpenSSL 3 后端，严格校验证书链与主机名）；其它协议返回
+// unsupported scheme 错误。
 
 import "http.tess" as http;
+import "tls.tess" as tls;
 import plugin::tess_net;
 
 // ---- 内部：字节检索与响应边界 ----
@@ -111,18 +113,32 @@ pub fn impl_send_request(stream: Int, request_text: &String, timeout_ms: Int) ->
     }
 }
 
-/// 读取完整响应（按 Content-Length / chunked / 连接关闭边界），返回原始字节。
-pub fn impl_read_response_bytes(stream: Int, timeout_ms: Int) -> Result<[UInt8], Error> {
+fn read_some(stream: Int, use_tls: Bool, max_len: Int, timeout_ms: Int) -> Result<[UInt8], Error> {
+    if (use_tls) {
+        return tls::impl_read(stream, max_len, timeout_ms);
+    }
+    let read_result = tess_net::stream_read_timeout(stream, max_len, timeout_ms);
+    match (read_result) {
+        case ok(payload_handle) => {
+            let data = tess_net::payload_bytes(payload_handle)?;
+            tess_net::payload_release(payload_handle)?;
+            return ok(data);
+        }
+        case err(e) => {
+            return err(e);
+        }
+    }
+}
+
+fn read_response_bytes_over(stream: Int, use_tls: Bool, timeout_ms: Int) -> Result<[UInt8], Error> {
     var buf: [UInt8] = [];
     var header_end = -1;
     var content_length = -1;
     var chunked = false;
     while (true) {
-        let read_result = tess_net::stream_read_timeout(stream, 8192, timeout_ms);
+        let read_result = read_some(stream, use_tls, 8192, timeout_ms);
         match (read_result) {
-            case ok(payload_handle) => {
-                let data = tess_net::payload_bytes(payload_handle)?;
-                tess_net::payload_release(payload_handle)?;
+            case ok(data) => {
                 if (data.len() == 0) {
                     return ok(buf);
                 }
@@ -162,6 +178,11 @@ pub fn impl_read_response_bytes(stream: Int, timeout_ms: Int) -> Result<[UInt8],
     return ok(buf);
 }
 
+/// 读取完整响应（按 Content-Length / chunked / 连接关闭边界），返回原始字节。
+pub fn impl_read_response_bytes(stream: Int, timeout_ms: Int) -> Result<[UInt8], Error> {
+    return read_response_bytes_over(stream, false, timeout_ms);
+}
+
 /// 读取完整响应并解码为字符串（UTF-8；二进制响应请使用 impl_read_response_bytes）。
 pub fn impl_read_response(stream: Int, timeout_ms: Int) -> Result<String, Error> {
     let bytes = impl_read_response_bytes(stream, timeout_ms)?;
@@ -195,6 +216,22 @@ pub fn impl_request_bytes(host: &String, port: Int, request_data: &[UInt8], time
     return result;
 }
 
+/// 建立 TLS 连接→发送请求→读取响应→关闭连接，返回响应原始字节。
+pub fn impl_request_bytes_tls(host: &String, port: Int, request_data: &[UInt8], timeout_ms: Int) -> Result<[UInt8], Error> {
+    let stream = tls::impl_connect(host, port, timeout_ms)?;
+    let wr = tls::impl_write_all(stream, request_data, timeout_ms);
+    match (wr) {
+        case ok(_) => {}
+        case err(e) => {
+            tls::impl_close(stream);
+            return err(e);
+        }
+    }
+    let result = read_response_bytes_over(stream, true, timeout_ms);
+    tls::impl_close(stream);
+    return result;
+}
+
 /// 建立连接→发送请求→读取响应→关闭连接，返回响应文本。
 pub fn impl_request(host: &String, port: Int, request_text: &String, timeout_ms: Int) -> Result<String, Error> {
     let bytes = http::string_to_bytes(request_text);
@@ -202,16 +239,13 @@ pub fn impl_request(host: &String, port: Int, request_text: &String, timeout_ms:
     return ok(http::bytes_to_string(&resp));
 }
 
-/// 解析 URL 后发送请求：仅支持 http 明文；https 返回 unsupported scheme 错误。
+/// 解析 URL 后发送请求：支持 http 明文与 https（TLS，默认端口 443）；其它协议返回 unsupported scheme 错误。
 pub fn impl_request_url(method: &String, url: &String, headers: &String, body: &String, timeout_ms: Int) -> Result<String, Error> {
     let scheme = http::url_parse_scheme(url);
     if (scheme.len() == 0) {
         return err(Error::new("invalid argument: url requires scheme"));
     }
-    if (scheme == "https") {
-        return err(Error::new("unsupported scheme: https (TLS not supported)"));
-    }
-    if (scheme != "http") {
+    if (scheme != "http" && scheme != "https") {
         return err(Error::new(format("unsupported scheme: {}", scheme)));
     }
     let host = http::url_parse_host(url);
@@ -226,6 +260,11 @@ pub fn impl_request_url(method: &String, url: &String, headers: &String, body: &
         return err(Error::new("invalid argument: port must be 1..65535"));
     }
     let req = http::build_request(method, url, headers, body)?;
+    if (scheme == "https") {
+        let req_bytes = http::string_to_bytes(&req);
+        let resp = impl_request_bytes_tls(&host, port, &req_bytes, timeout_ms)?;
+        return ok(http::bytes_to_string(&resp));
+    }
     return impl_request(&host, port, &req, timeout_ms);
 }
 

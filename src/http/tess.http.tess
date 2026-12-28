@@ -6,8 +6,11 @@
 // 网络底座：client.tess / server.tess 通过 import plugin::tess_net 依赖 Tess.Net 插件，
 // 根 tess.toml 以 [plugins.tess_net]（export = "static"）声明，构建时由 tessc 将 net 源码
 // 合并进 .tlb 的 src/deps/tess_net/（产物自包含）。
+// HTTPS：client.tess 通过 tls.tess（OpenSSL 3 extern FFI：tls_win.tess / tls_posix.tess）
+// 支持 https（默认端口 443），默认严格校验证书链与主机名；TLS 错误前缀为 `tls:`。
 // 平台：net 的 win / posix .tlb 内统一含 src/win.tess 入口，HTTP 源码无需平台分支；
-// POSIX 构建时由 build.ps1 同步 package_platform 字面量为 posix-x64。
+// POSIX 构建时由 build.ps1 在暂存目录用 tls_posix.tess 替换 tls_win.tess，
+// 并同步 package_platform 字面量为 posix-x64。
 // 约定：
 // - 导出函数通过 http:: / client:: / server:: 限定调用底层实现；
 // - 导出函数签名须满足 Tess v0.6.7 L2 插件的 FFI 安全类型集（不使用结构体/枚举作导出类型）；
@@ -16,6 +19,7 @@
 import "http.tess" as http;
 import "client.tess" as client;
 import "server.tess" as server;
+import "tls.tess" as tls;
 
 const DEFAULT_TIMEOUT_MS: Int = 10000;
 const MAX_RESPONSE_SIZE: Int = 16777216;
@@ -49,7 +53,7 @@ pub fn package_name() -> String {
 
 /// 组件包版本（本文件内直接维护）。
 pub fn package_version() -> String {
-    return "0.1.0";
+    return "0.2.0";
 }
 
 /// 组件包目标平台（本文件内直接维护）。
@@ -69,7 +73,7 @@ pub fn max_response_size() -> Int {
 
 /// 默认 User-Agent 值。
 pub fn default_user_agent() -> String {
-    return "tess.http/0.1.0";
+    return "tess.http/0.2.0";
 }
 
 // ---- 导出：错误判定 ----
@@ -94,9 +98,14 @@ pub fn is_protocol_error(message: &String) -> Bool {
     return plugin_is_error_kind(plugin_copy_text(message), "protocol error");
 }
 
-/// 是否为不支持的协议（如 https）。
+/// 是否为不支持的协议（如 ftp 等非 http/https 协议）。
 pub fn is_unsupported_scheme(message: &String) -> Bool {
     return plugin_is_error_kind(plugin_copy_text(message), "unsupported scheme");
+}
+
+/// 是否为 TLS/HTTPS 错误（握手、证书校验或加密读写失败）。
+pub fn is_tls(message: &String) -> Bool {
+    return plugin_is_error_kind(plugin_copy_text(message), "tls");
 }
 
 /// 是否为连接/句柄已关闭。
@@ -461,7 +470,7 @@ pub fn request(host: &String, port: Int, request_text: &String, timeout_ms: Int)
     return client::impl_request(&h, port, &r, timeout_ms);
 }
 
-/// 解析 URL 后发送请求（仅支持 http 明文；https 返回 unsupported scheme 错误）。
+/// 解析 URL 后发送请求（支持 http 明文与 https TLS，默认端口分别为 80 / 443）。
 pub fn request_url(method: &String, url: &String, headers: &String, body: &String, timeout_ms: Int) -> Result<String, Error> {
     let m = plugin_copy_text(method);
     let u = plugin_copy_text(url);
@@ -513,6 +522,33 @@ pub fn head(url: &String, headers: &String, timeout_ms: Int) -> Result<String, E
     let u = plugin_copy_text(url);
     let h = plugin_copy_text(headers);
     return client::impl_head(&u, &h, timeout_ms);
+}
+
+// ---- 导出：TLS 客户端流 ----
+
+/// 建立 TLS 连接（严格校验证书链与主机名），返回 TLS 流句柄。
+pub fn tls_connect(host: &String, port: Int, timeout_ms: Int) -> Result<Int, Error> {
+    let h = plugin_copy_text(host);
+    return tls::impl_connect(&h, port, timeout_ms);
+}
+
+/// 向 TLS 流发送完整文本（UTF-8），返回发送字节数。
+pub fn tls_send(stream: Int, data: &String, timeout_ms: Int) -> Result<Int, Error> {
+    let value = plugin_copy_text(data);
+    let bytes = http::string_to_bytes(&value);
+    return tls::impl_write_all(stream, &bytes, timeout_ms);
+}
+
+/// 从 TLS 流读取最多 max_len 字节并解码为字符串（UTF-8；对端关闭返回空串）。
+pub fn tls_read(stream: Int, max_len: Int, timeout_ms: Int) -> Result<String, Error> {
+    let bytes = tls::impl_read(stream, max_len, timeout_ms)?;
+    return ok(http::bytes_to_string(&bytes));
+}
+
+/// 关闭 TLS 流（幂等）。
+pub fn tls_close(stream: Int) -> Unit {
+    tls::impl_close(stream);
+    return;
 }
 
 // ---- 导出：服务端 ----

@@ -8,9 +8,10 @@
 # declared as `[plugins.tess_net]` (`export = "static"`) in tess.toml; tessc
 # merges the net sources into the produced .tlb under `src/deps/tess_net/`.
 # To keep the repository manifest untouched and support -SourceDir/-NetTlb and
-# POSIX platform-literal overrides, a temp staging directory receives the HTTP
-# sources, a copy of the net .tlb under `libs/`, and a staged manifest holding
-# only `[plugins.tess_net]`.
+# POSIX overrides, a temp staging directory receives the HTTP sources, a copy of
+# the net .tlb under `libs/`, and a staged manifest holding only
+# `[plugins.tess_net]`. POSIX builds also replace the staged tls_win.tess with
+# tls_posix.tess and swap the package_platform literal to posix-x64.
 # The resulting HTTP .tlb is self-contained: hosts only declare `[plugins.tess_http]`.
 # Prints the command text of each step before executing it.
 # Any failure aborts the build.
@@ -119,8 +120,12 @@ try {
     Show-Step "Copy-Item `"$NetTlb`" `"$StageNetTlb`""
     Copy-Item $NetTlb $StageNetTlb
 
-    # 3. POSIX build: swap the package_platform literal in the staged root module.
+    # 3. POSIX build: swap the TLS backend and the package_platform literal.
     if ($Platform -eq "posix") {
+        $StageWinTls = Join-Path $StageSrc "tls_win.tess"
+        $StagePosixTls = Join-Path $StageSrc "tls_posix.tess"
+        Show-Step "Copy-Item `"$StagePosixTls`" `"$StageWinTls`" -Force"
+        Copy-Item $StagePosixTls $StageWinTls -Force
         $StagedRoot = Join-Path $StageSrc "tess.http.tess"
         Show-Step "[System.IO.File]::ReadAllText(`"$StagedRoot`").Replace('return `"win-x64`";', 'return `"posix-x64`";')"
         $StagedText = [System.IO.File]::ReadAllText($StagedRoot)

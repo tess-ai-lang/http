@@ -1,0 +1,322 @@
+// Tess.Http TLS 流模块（平台无关层，基于平台后端 tls_win.tess / tls_posix.tess）
+//
+// 提供带严格证书/主机名校验的 TLS 客户端流：
+// - impl_connect(host, port, timeout_ms) -> 流句柄（Int 控制块指针）；
+// - impl_read(handle, max_len, timeout_ms) -> 原始字节（连接关闭时返回空数组）；
+// - impl_write_all(handle, data, timeout_ms) -> 写入字节数；
+// - impl_close(handle) -> 幂等关闭（释放 SSL/SSL_CTX/socket，保留控制块占位）。
+// 错误消息类别前缀：`tls:`（握手/读写/证书校验失败）、`timeout:`、`closed:`、
+// `invalid argument:`、`connection refused:` 等套接字错误。
+// 句柄控制块布局（48 字节）：0=魔数、8=sock、16=SSL_CTX*、24=SSL*、32=state(1 活动/0 关闭)。
+
+import "tls_common.tess" as common;
+import "tls_win.tess" as backend;
+
+const TLS_HANDLE_SIZE: Int = 48;
+const TLS_HANDLE_OFF_KIND: Int = 0;
+const TLS_HANDLE_OFF_SOCK: Int = 8;
+const TLS_HANDLE_OFF_CTX: Int = 16;
+const TLS_HANDLE_OFF_SSL: Int = 24;
+const TLS_HANDLE_OFF_STATE: Int = 32;
+const TLS_HANDLE_MAGIC: Int = 0x544C5331;
+const TLS_STATE_OPEN: Int = 1;
+const TLS_STATE_CLOSED: Int = 0;
+const TLS_MAX_BUFFER_SIZE: Int = 16777216;
+
+// OpenSSL SSL_get_error 返回值
+const SSL_ERROR_SSL: Int = 1;
+const SSL_ERROR_WANT_READ: Int = 2;
+const SSL_ERROR_WANT_WRITE: Int = 3;
+const SSL_ERROR_SYSCALL: Int = 5;
+const SSL_ERROR_ZERO_RETURN: Int = 6;
+
+fn closed_message() -> String {
+    return common::error_message("closed", "tls stream is closed");
+}
+
+fn invalid_argument_message(detail: String) -> String {
+    return common::error_message("invalid argument", detail);
+}
+
+fn out_of_memory_message() -> String {
+    return common::error_message("out of memory", "native allocation failed");
+}
+
+fn tls_message(detail: String) -> String {
+    return common::error_message("tls", detail);
+}
+
+fn empty_bytes() -> [UInt8] {
+    var out: [UInt8] = [];
+    return out;
+}
+
+fn timed_out(start_ms: Int, timeout_ms: Int) -> Bool {
+    if (timeout_ms < 0) {
+        return false;
+    }
+    let now = backend::now_ms();
+    if (now - start_ms >= timeout_ms) {
+        return true;
+    }
+    return false;
+}
+
+fn check_handle(handle: Int) -> Result<Unit, Error> {
+    if (handle <= 0) {
+        return err(Error::new(closed_message()));
+    }
+    if (common::load_i64_at(handle, TLS_HANDLE_OFF_KIND) != TLS_HANDLE_MAGIC) {
+        return err(Error::new(invalid_argument_message("invalid tls stream handle")));
+    }
+    if (common::load_i64_at(handle, TLS_HANDLE_OFF_STATE) != TLS_STATE_OPEN) {
+        return err(Error::new(closed_message()));
+    }
+    return ok(());
+}
+
+/// 建立到 host:port 的 TCP 连接并完成 TLS 握手（校验证书链与主机名），返回 TLS 流句柄。
+pub fn impl_connect(host: &String, port: Int, timeout_ms: Int) -> Result<Int, Error> {
+    if (port <= 0 || port > 65535) {
+        return err(Error::new(invalid_argument_message("port must be 1..65535")));
+    }
+    let host_text = host.trim();
+    if (host_text.len() == 0) {
+        return err(Error::new(invalid_argument_message("host requires non-empty value")));
+    }
+    backend::net_start()?;
+    let sock = backend::tcp_connect(host_text, port, timeout_ms)?;
+    var ctx: Int = 0;
+    match (backend::ssl_ctx_new()) {
+        case ok(v) => {
+            ctx = v;
+        }
+        case err(e) => {
+            backend::sock_close(sock);
+            return err(e);
+        }
+    }
+    var ssl: Int = 0;
+    match (backend::ssl_new_verified(ctx, sock, host_text)) {
+        case ok(v) => {
+            ssl = v;
+        }
+        case err(e) => {
+            backend::ssl_ctx_free(ctx);
+            backend::sock_close(sock);
+            return err(e);
+        }
+    }
+    backend::sock_set_timeouts(sock, timeout_ms);
+    let start = backend::now_ms();
+    var handshake_error = "";
+    var handshake_ok = false;
+    while (true) {
+        backend::ssl_clear_errors();
+        let rc = backend::ssl_connect(ssl);
+        if (rc == 1) {
+            handshake_ok = true;
+            break;
+        }
+        let code = backend::ssl_get_error(ssl, rc);
+        if (code == SSL_ERROR_WANT_READ || code == SSL_ERROR_WANT_WRITE) {
+            if (timed_out(start, timeout_ms)) {
+                handshake_error = common::timeout_message("tls handshake");
+                break;
+            }
+            continue;
+        }
+        if (code == SSL_ERROR_SYSCALL) {
+            let os_code = backend::sock_last_error();
+            if (backend::sock_error_timed_out(os_code) || timed_out(start, timeout_ms)) {
+                handshake_error = common::timeout_message("tls handshake");
+                break;
+            }
+            if (os_code == 0) {
+                handshake_error = tls_message("handshake failed: peer closed connection");
+                break;
+            }
+            handshake_error = tls_message("handshake failed: " + backend::sock_error_message("handshake", os_code));
+            break;
+        }
+        if (code == SSL_ERROR_SSL) {
+            handshake_error = tls_message("handshake failed: " + backend::ssl_last_error_text());
+            break;
+        }
+        handshake_error = tls_message("handshake failed: " + backend::ssl_last_error_text());
+        break;
+    }
+    if (!handshake_ok) {
+        backend::ssl_free(ssl);
+        backend::ssl_ctx_free(ctx);
+        backend::sock_close(sock);
+        return err(Error::new(handshake_error));
+    }
+    let handle = backend::alloc_zero(TLS_HANDLE_SIZE);
+    if (handle == 0) {
+        backend::ssl_shutdown(ssl);
+        backend::ssl_free(ssl);
+        backend::ssl_ctx_free(ctx);
+        backend::sock_close(sock);
+        return err(Error::new(out_of_memory_message()));
+    }
+    common::store_i64_at(handle, TLS_HANDLE_OFF_KIND, TLS_HANDLE_MAGIC);
+    common::store_i64_at(handle, TLS_HANDLE_OFF_SOCK, sock);
+    common::store_i64_at(handle, TLS_HANDLE_OFF_CTX, ctx);
+    common::store_i64_at(handle, TLS_HANDLE_OFF_SSL, ssl);
+    common::store_i64_at(handle, TLS_HANDLE_OFF_STATE, TLS_STATE_OPEN);
+    return ok(handle);
+}
+
+/// 从 TLS 流读取最多 max_len 字节；对端正常关闭（EOF）返回空数组。
+pub fn impl_read(handle: Int, max_len: Int, timeout_ms: Int) -> Result<[UInt8], Error> {
+    if (max_len <= 0 || max_len > TLS_MAX_BUFFER_SIZE) {
+        return err(Error::new(invalid_argument_message(format("max_len must be in 1..{}", 16777216))));
+    }
+    check_handle(handle)?;
+    let sock = common::load_i64_at(handle, TLS_HANDLE_OFF_SOCK);
+    let ssl = common::load_i64_at(handle, TLS_HANDLE_OFF_SSL);
+    let buf = backend::alloc_zero(max_len);
+    if (buf == 0) {
+        return err(Error::new(out_of_memory_message()));
+    }
+    backend::sock_set_timeouts(sock, timeout_ms);
+    let start = backend::now_ms();
+    while (true) {
+        backend::ssl_clear_errors();
+        let rc = backend::ssl_read(ssl, buf, max_len);
+        if (rc > 0) {
+            let out = common::buffer_to_bytes(buf, rc);
+            backend::free_mem(buf);
+            return ok(out);
+        }
+        let code = backend::ssl_get_error(ssl, rc);
+        if (rc == 0 || code == SSL_ERROR_ZERO_RETURN) {
+            backend::free_mem(buf);
+            return ok(empty_bytes());
+        }
+        if (code == SSL_ERROR_WANT_READ || code == SSL_ERROR_WANT_WRITE) {
+            if (timed_out(start, timeout_ms)) {
+                backend::free_mem(buf);
+                return err(Error::new(common::timeout_message("tls read")));
+            }
+            continue;
+        }
+        if (code == SSL_ERROR_SYSCALL) {
+            let os_code = backend::sock_last_error();
+            if (backend::sock_error_timed_out(os_code) || timed_out(start, timeout_ms)) {
+                backend::free_mem(buf);
+                return err(Error::new(common::timeout_message("tls read")));
+            }
+            if (os_code == 0) {
+                backend::free_mem(buf);
+                return ok(empty_bytes());
+            }
+            let msg = backend::sock_error_message("tls read", os_code);
+            backend::free_mem(buf);
+            return err(Error::new(msg));
+        }
+        let msg = tls_message("read failed: " + backend::ssl_last_error_text());
+        backend::free_mem(buf);
+        return err(Error::new(msg));
+    }
+    return ok(empty_bytes());
+}
+
+/// 将 bytes 全部写入 TLS 流，返回写入字节数。
+pub fn impl_write_all(handle: Int, data: &[UInt8], timeout_ms: Int) -> Result<Int, Error> {
+    check_handle(handle)?;
+    let total = data.len();
+    if (total == 0) {
+        return ok(0);
+    }
+    let sock = common::load_i64_at(handle, TLS_HANDLE_OFF_SOCK);
+    let ssl = common::load_i64_at(handle, TLS_HANDLE_OFF_SSL);
+    let buf = backend::alloc_zero(total);
+    if (buf == 0) {
+        return err(Error::new(out_of_memory_message()));
+    }
+    let copied = common::bytes_to_buffer(data, buf);
+    if (copied != total) {
+        backend::free_mem(buf);
+        return err(Error::new(invalid_argument_message("data copy size mismatch")));
+    }
+    backend::sock_set_timeouts(sock, timeout_ms);
+    let start = backend::now_ms();
+    var offset = 0;
+    while (offset < total) {
+        backend::ssl_clear_errors();
+        let rc = backend::ssl_write(ssl, buf + offset, total - offset);
+        if (rc > 0) {
+            offset = offset + rc;
+            continue;
+        }
+        let code = backend::ssl_get_error(ssl, rc);
+        if (code == SSL_ERROR_WANT_READ || code == SSL_ERROR_WANT_WRITE) {
+            if (timed_out(start, timeout_ms)) {
+                backend::free_mem(buf);
+                return err(Error::new(common::timeout_message("tls write")));
+            }
+            continue;
+        }
+        if (code == SSL_ERROR_SYSCALL) {
+            let os_code = backend::sock_last_error();
+            if (backend::sock_error_timed_out(os_code) || timed_out(start, timeout_ms)) {
+                backend::free_mem(buf);
+                return err(Error::new(common::timeout_message("tls write")));
+            }
+            let msg = backend::sock_error_message("tls write", os_code);
+            backend::free_mem(buf);
+            return err(Error::new(msg));
+        }
+        if (code == SSL_ERROR_ZERO_RETURN) {
+            backend::free_mem(buf);
+            return err(Error::new(common::error_message("closed", "tls stream closed by peer")));
+        }
+        let msg = tls_message("write failed: " + backend::ssl_last_error_text());
+        backend::free_mem(buf);
+        return err(Error::new(msg));
+    }
+    backend::free_mem(buf);
+    return ok(offset);
+}
+
+/// 关闭 TLS 流（幂等）：发送 close_notify 并释放 SSL/SSL_CTX/socket。
+pub fn impl_close(handle: Int) -> Unit {
+    if (handle <= 0) {
+        return;
+    }
+    if (common::load_i64_at(handle, TLS_HANDLE_OFF_KIND) != TLS_HANDLE_MAGIC) {
+        return;
+    }
+    if (common::load_i64_at(handle, TLS_HANDLE_OFF_STATE) != TLS_STATE_OPEN) {
+        return;
+    }
+    common::store_i64_at(handle, TLS_HANDLE_OFF_STATE, TLS_STATE_CLOSED);
+    let sock = common::load_i64_at(handle, TLS_HANDLE_OFF_SOCK);
+    let ctx = common::load_i64_at(handle, TLS_HANDLE_OFF_CTX);
+    let ssl = common::load_i64_at(handle, TLS_HANDLE_OFF_SSL);
+    common::store_i64_at(handle, TLS_HANDLE_OFF_SSL, 0);
+    common::store_i64_at(handle, TLS_HANDLE_OFF_CTX, 0);
+    if (ssl != 0) {
+        backend::sock_set_timeouts(sock, 1000);
+        backend::ssl_shutdown(ssl);
+        backend::ssl_free(ssl);
+    }
+    if (ctx != 0) {
+        backend::ssl_ctx_free(ctx);
+    }
+    backend::sock_close(sock);
+    return;
+}
+
+/// 判断流句柄是否可用（已打开）。
+pub fn impl_is_open(handle: Int) -> Bool {
+    if (handle <= 0) {
+        return false;
+    }
+    if (common::load_i64_at(handle, TLS_HANDLE_OFF_KIND) != TLS_HANDLE_MAGIC) {
+        return false;
+    }
+    return common::load_i64_at(handle, TLS_HANDLE_OFF_STATE) == TLS_STATE_OPEN;
+}
