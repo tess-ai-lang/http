@@ -71,6 +71,17 @@ fn expect_text_err(r: Result<String, Error>, ctx: String) -> String {
     }
 }
 
+fn expect_int_err(r: Result<Int, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+}
+
 // ---- 值参数包装 ----
 
 fn uenc(t: String) -> String {
@@ -285,6 +296,41 @@ fn tls_close(stream: Int) -> Unit {
     return;
 }
 
+fn alloc_buffer(size: Int) -> Int {
+    return expect_int(tess_http::buffer_alloc(size), "buffer_alloc");
+}
+
+fn free_buffer(ptr: Int) -> Unit {
+    expect_unit(tess_http::buffer_free(ptr), "buffer_free");
+    return;
+}
+
+// 读取原生缓冲中的 ASCII 文本（测试用主机侧按字节拼接，不使用插件内 String 构造）。
+fn native_ascii_text(ptr: Int, len: Int) -> String {
+    var out = "";
+    var chunk = "";
+    var chunk_len = 0;
+    var i = 0;
+    while (i < len) {
+        var b: Int = 0;
+        unsafe {
+            b = load_u8(ptr + i);
+        };
+        chunk = chunk + format("{}", (b & 0xFF) as Char);
+        chunk_len += 1;
+        if (chunk_len >= 64) {
+            out = out + chunk;
+            chunk = "";
+            chunk_len = 0;
+        }
+        i += 1;
+    }
+    if (chunk_len > 0) {
+        out = out + chunk;
+    }
+    return out;
+}
+
 // ---- 检查项 ----
 
 fn check_metadata() -> Unit {
@@ -456,12 +502,240 @@ fn check_loopback_server_respond() -> Unit {
     return;
 }
 
+fn check_loopback_chunked() -> Unit {
+    let listener = expect_int(listen("127.0.0.1", 0), "server_listen 3");
+    let addr = expect_text(tess_http::server_local_addr(listener), "server_local_addr 3");
+    let port = port_of_addr(addr);
+    let client = expect_int(connect("127.0.0.1", port, 3000), "client_connect 3");
+    let raw_request = "POST /c HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    let sent = expect_int(send_request(client, raw_request, 3000), "client_send_request 3");
+    assert(sent == raw_request.len(), "sent chunked request");
+    let server_side = expect_int(tess_http::server_accept(listener, 3000), "server_accept 3");
+    let received = expect_text(tess_http::server_read_request(server_side, 3000), "server_read_request 3");
+    assert(rmethod(received) == "POST", "chunked request method");
+    assert(expect_text(rbody(received), "chunked request body") == "hello world", "chunked request body");
+
+    let chunked_response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    expect_unit(write_response(server_side, chunked_response, 3000), "server_write_response chunked");
+    close_stream(server_side);
+    let client_response = expect_text(tess_http::client_read_response(client, 3000), "client_read_response 3");
+    assert(expect_int(rstatus(client_response), "chunked response status") == 200, "chunked response status");
+    assert(expect_text(resp_body(client_response), "chunked response body") == "hello world", "chunked response body");
+    close_client(client);
+    close_listener(listener);
+    return;
+}
+
+fn check_loopback_large() -> Unit {
+    let listener = expect_int(listen("127.0.0.1", 0), "server_listen 4");
+    let addr = expect_text(tess_http::server_local_addr(listener), "server_local_addr 4");
+    let port = port_of_addr(addr);
+    let client = expect_int(connect("127.0.0.1", port, 3000), "client_connect 4");
+    let request = expect_text(build_get(format("http://127.0.0.1:{}/big", port), ""), "build_get 4");
+    expect_int(send_request(client, request, 3000), "client_send_request 4");
+    let server_side = expect_int(tess_http::server_accept(listener, 3000), "server_accept 4");
+    let received = expect_text(tess_http::server_read_request(server_side, 3000), "server_read_request 4");
+    assert(rpath(received) == "/big", "large request path");
+
+    var half = "";
+    var i = 0;
+    while (i < 500) {
+        half = half + "0123456789";
+        i += 1;
+    }
+    let big = format("{}{}", half, half);
+    let headers = hset("", "Content-Type", "text/plain");
+    expect_unit(respond(server_side, 200, headers, big, 3000), "server_respond big");
+    close_stream(server_side);
+    let client_response = expect_text(tess_http::client_read_response(client, 3000), "client_read_response 4");
+    let got_body = expect_text(resp_body(client_response), "big response body");
+    assert(got_body.len() == 10000, "big response length");
+    assert(got_body == big, "big response content");
+    close_client(client);
+    close_listener(listener);
+    return;
+}
+
+fn check_native_read_exports() -> Unit {
+    let cap = 8192 * 3;
+    let zero_size = 0;
+    assert(expect_int(tess_http::buffer_alloc(zero_size), "buffer_alloc 0") == 0, "zero-size buffer alloc");
+    free_buffer(0);
+
+    // GET 请求：server_read_request_into + client_read_response_into
+    let listener = expect_int(listen("127.0.0.1", 0), "native listen 1");
+    let addr = expect_text(tess_http::server_local_addr(listener), "native local addr 1");
+    let port = port_of_addr(addr);
+    let client = expect_int(connect("127.0.0.1", port, 3000), "native connect 1");
+    let get_raw = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    expect_int(send_request(client, get_raw, 3000), "native send get");
+    let server_side = expect_int(tess_http::server_accept(listener, 3000), "native accept 1");
+    let req_buf = alloc_buffer(cap);
+    assert(req_buf != 0, "alloc request buffer");
+    let req_len = expect_int(tess_http::server_read_request_into(server_side, 3000, req_buf, cap), "read_request_into get");
+    assert(native_ascii_text(req_buf, req_len) == get_raw, "native get request text");
+    free_buffer(req_buf);
+
+    let resp_raw = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    expect_unit(write_response(server_side, resp_raw, 3000), "native write resp 1");
+    close_stream(server_side);
+    let resp_buf = alloc_buffer(cap);
+    let resp_len = expect_int(tess_http::client_read_response_into(client, 3000, resp_buf, cap), "read_response_into 1");
+    assert(native_ascii_text(resp_buf, resp_len) == resp_raw, "native response text 1");
+    free_buffer(resp_buf);
+    close_client(client);
+    close_listener(listener);
+
+    // POST Content-Length 请求体
+    let listener2 = expect_int(listen("127.0.0.1", 0), "native listen 2");
+    let addr2 = expect_text(tess_http::server_local_addr(listener2), "native local addr 2");
+    let port2 = port_of_addr(addr2);
+    let client2 = expect_int(connect("127.0.0.1", port2, 3000), "native connect 2");
+    let post_raw = "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\nhello";
+    expect_int(send_request(client2, post_raw, 3000), "native send post");
+    let server_side2 = expect_int(tess_http::server_accept(listener2, 3000), "native accept 2");
+    let post_buf = alloc_buffer(cap);
+    let post_len = expect_int(tess_http::server_read_request_into(server_side2, 3000, post_buf, cap), "read_request_into post");
+    assert(native_ascii_text(post_buf, post_len) == post_raw, "native post request text");
+    free_buffer(post_buf);
+    close_stream(server_side2);
+    close_client(client2);
+    close_listener(listener2);
+
+    // chunked 请求
+    let listener3 = expect_int(listen("127.0.0.1", 0), "native listen 3");
+    let addr3 = expect_text(tess_http::server_local_addr(listener3), "native local addr 3");
+    let port3 = port_of_addr(addr3);
+    let client3 = expect_int(connect("127.0.0.1", port3, 3000), "native connect 3");
+    let chunk_raw = "POST /c HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    expect_int(send_request(client3, chunk_raw, 3000), "native send chunked");
+    let server_side3 = expect_int(tess_http::server_accept(listener3, 3000), "native accept 3");
+    let chunk_buf = alloc_buffer(cap);
+    let chunk_len = expect_int(tess_http::server_read_request_into(server_side3, 3000, chunk_buf, cap), "read_request_into chunked");
+    assert(native_ascii_text(chunk_buf, chunk_len) == chunk_raw, "native chunked request text");
+    free_buffer(chunk_buf);
+    close_stream(server_side3);
+    close_client(client3);
+    close_listener(listener3);
+
+    // 连接关闭边界（无 Content-Length 响应）
+    let listener4 = expect_int(listen("127.0.0.1", 0), "native listen 4");
+    let addr4 = expect_text(tess_http::server_local_addr(listener4), "native local addr 4");
+    let port4 = port_of_addr(addr4);
+    let client4 = expect_int(connect("127.0.0.1", port4, 3000), "native connect 4");
+    let get_raw4 = "GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    expect_int(send_request(client4, get_raw4, 3000), "native send 4");
+    let server_side4 = expect_int(tess_http::server_accept(listener4, 3000), "native accept 4");
+    let drain_buf = alloc_buffer(cap);
+    let drain_len = expect_int(tess_http::server_read_request_into(server_side4, 3000, drain_buf, cap), "read_request_into 4");
+    assert(native_ascii_text(drain_buf, drain_len) == get_raw4, "native request 4");
+    free_buffer(drain_buf);
+    let close_resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nstreamed";
+    expect_unit(write_response(server_side4, close_resp, 3000), "native write resp 4");
+    close_stream(server_side4);
+    let close_buf = alloc_buffer(cap);
+    let close_len = expect_int(tess_http::client_read_response_into(client4, 3000, close_buf, cap), "read_response_into close boundary");
+    assert(native_ascii_text(close_buf, close_len) == close_resp, "native close-boundary response text");
+    free_buffer(close_buf);
+    close_client(client4);
+    close_listener(listener4);
+
+    // 大于 8192 的响应分块读取
+    let listener5 = expect_int(listen("127.0.0.1", 0), "native listen 5");
+    let addr5 = expect_text(tess_http::server_local_addr(listener5), "native local addr 5");
+    let port5 = port_of_addr(addr5);
+    let client5 = expect_int(connect("127.0.0.1", port5, 3000), "native connect 5");
+    let get_raw5 = "GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    expect_int(send_request(client5, get_raw5, 3000), "native send 5");
+    let server_side5 = expect_int(tess_http::server_accept(listener5, 3000), "native accept 5");
+    let big_req_buf = alloc_buffer(cap);
+    let big_req_len = expect_int(tess_http::server_read_request_into(server_side5, 3000, big_req_buf, cap), "read_request_into 5");
+    assert(native_ascii_text(big_req_buf, big_req_len) == get_raw5, "native request 5");
+    free_buffer(big_req_buf);
+
+    var half = "";
+    var i = 0;
+    while (i < 500) {
+        half = half + "0123456789";
+        i += 1;
+    }
+    let big = format("{}{}", half, half);
+    let big_headers = hset("", "Content-Type", "text/plain");
+    let big_response = expect_text(build_response(200, "", big_headers, big), "native big response build");
+    expect_unit(write_response(server_side5, big_response, 3000), "native big write");
+    close_stream(server_side5);
+    let big_cap = 64 * 1024;
+    let big_buf = alloc_buffer(big_cap);
+    let big_len = expect_int(tess_http::client_read_response_into(client5, 3000, big_buf, big_cap), "read_response_into big");
+    assert(big_len == big_response.len(), "native big response length");
+    assert(native_ascii_text(big_buf, big_len) == big_response, "native big response text");
+    free_buffer(big_buf);
+    close_client(client5);
+    close_listener(listener5);
+
+    // dst_cap 不足：返回 invalid argument 错误而不是部分成功
+    let listener6 = expect_int(listen("127.0.0.1", 0), "native listen 6");
+    let addr6 = expect_text(tess_http::server_local_addr(listener6), "native local addr 6");
+    let port6 = port_of_addr(addr6);
+    let client6 = expect_int(connect("127.0.0.1", port6, 3000), "native connect 6");
+    let small_raw = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    expect_int(send_request(client6, small_raw, 3000), "native send 6");
+    let server_side6 = expect_int(tess_http::server_accept(listener6, 3000), "native accept 6");
+    let tiny_buf = alloc_buffer(16);
+    match (tess_http::server_read_request_into(server_side6, 3000, tiny_buf, 16)) {
+        case ok(_) => {
+            panic("read_request_into must fail when dst_cap is too small");
+        }
+        case err(e) => {
+            assert(is_invalid_arg_msg(e.message), "read_request_into small dst_cap invalid argument");
+        }
+    }
+    free_buffer(tiny_buf);
+    close_stream(server_side6);
+    close_client(client6);
+    close_listener(listener6);
+    return;
+}
+
+fn check_request_line_into() -> Unit {
+    let cap = 128;
+    let buf = alloc_buffer(cap);
+    let req1 = "GET /health?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    let n1 = expect_int(tess_http::request_line_into(&req1, buf, cap), "request_line_into get");
+    assert(native_ascii_text(buf, n1) == "GET\n/health", "request_line_into method path");
+
+    let req2 = "POST ?q=1 HTTP/1.1\r\n\r\n";
+    let n2 = expect_int(tess_http::request_line_into(&req2, buf, cap), "request_line_into query-only target");
+    assert(native_ascii_text(buf, n2) == "POST\n/", "request_line_into slash path");
+
+    let req3 = "GET\r\n\r\n";
+    let n3 = expect_int(tess_http::request_line_into(&req3, buf, cap), "request_line_into no target");
+    assert(native_ascii_text(buf, n3) == "GET\n", "request_line_into empty path");
+
+    let zero_msg = expect_int_err(tess_http::request_line_into(&req1, 0, cap), "request_line_into zero dst");
+    assert(is_invalid_arg_msg(zero_msg), "request_line_into zero dst invalid argument");
+    let cap_msg = expect_int_err(tess_http::request_line_into(&req1, buf, 0), "request_line_into zero cap");
+    assert(is_invalid_arg_msg(cap_msg), "request_line_into zero cap invalid argument");
+
+    let keep_len = expect_int(tess_http::request_line_into(&req1, buf, cap), "request_line_into refill");
+    assert(native_ascii_text(buf, keep_len) == "GET\n/health", "request_line_into refill value");
+    let small_msg = expect_int_err(tess_http::request_line_into(&req1, buf, 5), "request_line_into small cap");
+    assert(is_invalid_arg_msg(small_msg), "request_line_into small cap invalid argument");
+    assert(native_ascii_text(buf, keep_len) == "GET\n/health", "request_line_into no partial write on small cap");
+    free_buffer(buf);
+    return;
+}
+
 fn main() -> Result<Unit, Error> {
     check_metadata();
     check_protocol_exports();
     check_errors();
     check_loopback();
     check_loopback_server_respond();
+    check_loopback_chunked();
+    check_loopback_large();
+    check_native_read_exports();
+    check_request_line_into();
     print("http plugin smoke: ok\n");
     return ok(());
 }

@@ -99,6 +99,13 @@ test "url parse and build" {
     let root_only = "http://example.com";
     assert(http::url_parse_path(&root_only) == "/", "default path");
 
+    let mixed_case = "  HTTP://Example.com/Path?A=1#Frag  ";
+    assert(http::url_parse_scheme(&mixed_case) == "http", "scheme lowercased and trimmed");
+    assert(http::url_parse_host(&mixed_case) == "Example.com", "host preserves case");
+    assert(http::url_parse_path(&mixed_case) == "/Path", "path parsed after trim");
+    assert(http::url_parse_query(&mixed_case) == "A=1", "query parsed");
+    assert(http::url_parse_fragment(&mixed_case) == "Frag", "fragment parsed");
+
     let http_scheme = "http";
     let https_scheme = "https";
     let ftp_scheme = "ftp";
@@ -125,6 +132,16 @@ test "query get" {
     assert(http::query_get(&query, &name_c) == "x y", "plus decoded as space");
     assert(http::query_get(&query, &name_flag) == "", "flag value empty");
     assert(http::query_get(&query, &name_missing) == "", "missing param empty");
+
+    let bad_pct = "x=a%ZZb&y=ok";
+    let name_x = "x";
+    let name_y = "y";
+    assert(http::query_get(&bad_pct, &name_x) == "a%ZZb", "invalid percent falls back to raw");
+    assert(http::query_get(&bad_pct, &name_y) == "ok", "later params still parsed");
+    let encoded_name = "na%6De";
+    let name_value = "v";
+    let encoded_query = "name=v";
+    assert(http::query_get(&encoded_query, &encoded_name) == "v", "encoded key name matched");
 }
 
 test "status and method" {
@@ -289,4 +306,170 @@ test "base64 and basic auth" {
     let user = "user";
     let pass = "pass";
     assert(http::basic_auth_header(&user, &pass) == "Basic dXNlcjpwYXNz", "basic auth header");
+}
+
+test "linear text builders regression" {
+    var raw_bytes: [UInt8] = [];
+    var i = 0;
+    while (i < 2000) {
+        raw_bytes.push((65 + (i % 26)) as UInt8);
+        i += 1;
+    }
+    let large = http::bytes_to_string(&raw_bytes);
+    assert(large.len() == 2000, "large bytes_to_string length");
+    assert(large.starts_with("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), "large bytes_to_string prefix");
+    assert(large.ends_with("ABCDEFGHIJKLMNOPQRSTUVWX"), "large bytes_to_string suffix");
+
+    var mixed: [UInt8] = [65u8, 0xFFu8, 255u8, 66u8];
+    let fixed = http::bytes_to_string(&mixed);
+    assert(fixed.len() == 8, "invalid bytes replaced with U+FFFD");
+
+    var spaced: [UInt8] = [];
+    i = 0;
+    while (i < 300) {
+        if (i % 10 == 0) {
+            spaced.push(32u8);
+        } else {
+            spaced.push((97 + (i % 26)) as UInt8);
+        }
+        i += 1;
+    }
+    let long_url = http::bytes_to_string(&spaced);
+    let encoded_url = http::url_encode(&long_url);
+    assert(encoded_url.len() == 360, "long url_encode length");
+    assert(ok_text(http::url_decode(&encoded_url), "long url_decode") == long_url, "long url round trip");
+}
+
+test "bulk headers and response build regression" {
+    var headers = "";
+    var k = 0;
+    while (k < 50) {
+        let name = format("X-H-{}", k);
+        let value = format("v{}", k);
+        let next = http::header_set(&headers, &name, &value);
+        headers = next;
+        k += 1;
+    }
+    let first = "X-H-0";
+    let last = "X-H-49";
+    let mid = "X-H-25";
+    assert(http::header_get(&headers, &first) == "v0", "bulk first header");
+    assert(http::header_get(&headers, &last) == "v49", "bulk last header");
+    let replacement = "application/json";
+    let replaced = http::header_set(&headers, &mid, &replacement);
+    assert(http::header_get(&replaced, &mid) == "application/json", "bulk replace header");
+    let removed = http::header_remove(&replaced, &mid);
+    assert(!http::header_has(&removed, &mid), "bulk remove header");
+    assert(http::header_has(&removed, &last), "bulk remove keeps others");
+
+    let body = "payload body";
+    let resp = ok_text(http::build_response(200, &first, &replaced, &body), "bulk build_response");
+    assert(resp.starts_with("HTTP/1.1 200 X-H-0\r\n"), "bulk custom reason");
+    assert(resp.contains("Content-Length: 12\r\n"), "bulk content length");
+    assert(resp.ends_with("\r\n\r\npayload body"), "bulk body tail");
+    assert(http::response_header(&resp, &last) == "v49", "bulk response header kept");
+}
+
+test "chunked byte helpers regression" {
+    let raw = "4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\n\r\n";
+    let raw_bytes = http::string_to_bytes(&raw);
+    assert(http::chunked_bytes_complete(&raw_bytes), "complete chunked bytes");
+    let decoded = ok_bytes(http::chunked_decode_bytes(&raw_bytes), "chunked_decode_bytes");
+    assert(http::bytes_to_string(&decoded) == "Wikipedia", "chunked bytes decode");
+    let partial = "5\r\nhello\r\n";
+    let partial_bytes = http::string_to_bytes(&partial);
+    assert(!http::chunked_bytes_complete(&partial_bytes), "incomplete chunked bytes");
+
+    var big: [UInt8] = [];
+    var j = 0;
+    while (j < 400) {
+        big.push(97u8);
+        j += 1;
+    }
+    let big_text = http::bytes_to_string(&big);
+    let big_body = format("190\r\n{}\r\n0\r\n\r\n", big_text);
+    let big_decoded = ok_text(http::decode_chunked(&big_body), "decode big chunk");
+    assert(big_decoded.len() == 400, "big chunk decode length");
+    assert(big_decoded.starts_with("aaaa"), "big chunk content");
+}
+
+test "chunked text completeness regression" {
+    let raw = "POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\n\r\n";
+    let head_end = 48;
+    assert(http::chunked_text_complete(&raw, head_end), "complete chunked text");
+    let partial = "POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
+    assert(!http::chunked_text_complete(&partial, head_end), "incomplete chunked text");
+    let bad_size = "POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n";
+    assert(!http::chunked_text_complete(&bad_size, head_end), "invalid chunk size text");
+    let missing_term = "POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n";
+    assert(!http::chunked_text_complete(&missing_term, head_end), "missing chunk terminator text");
+    let lf_only = "POST /c HTTP/1.1\nTransfer-Encoding: chunked\n\n2\nok\n0\n\n";
+    let lf_head_end = 45;
+    assert(http::chunked_text_complete(&lf_only, lf_head_end), "LF-only chunked text");
+    let start = 0;
+    let body_only = "3\r\nabc\r\n0\r\n\r\n";
+    assert(http::chunked_text_complete(&body_only, start), "chunked text from zero");
+    let zero_only = "0\r\n\r\n";
+    assert(http::chunked_text_complete(&zero_only, start), "zero chunk text");
+    let empty = "";
+    assert(!http::chunked_text_complete(&empty, start), "empty chunked text");
+}
+
+test "range header helpers and body parsing regression" {
+    let raw = "POST /echo?x=1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nX-Test: value\r\n\r\nhelloEXTRA";
+    let full = raw.len();
+    let cl = "Content-Length";
+    assert(http::header_get_in_range(&raw, 0, full, &cl) == "5", "range content-length value");
+    assert(http::content_length_in_range(&raw, 0, full) == 5, "range content-length int");
+    let te = "Transfer-Encoding";
+    assert(http::header_get_in_range(&raw, 0, full, &te) == "chunked", "range transfer-encoding value");
+    assert(http::is_chunked_headers_in_range(&raw, 0, full), "range chunked flag");
+    let xt = "x-test";
+    assert(http::header_get_in_range(&raw, 0, full, &xt) == "value", "range header case-insensitive");
+    let missing = "X-Missing";
+    assert(http::header_get_in_range(&raw, 0, full, &missing) == "", "range missing header");
+
+    // 仅在头范围内扫描：不匹配正文中的同名文本
+    let header_end = http::header_get_in_range(&raw, 0, 30, &cl);
+    assert(header_end == "", "range header bounded by end");
+
+    let no_sep = "GET / HTTP/1.1\r\nHost: x\r\n";
+    let other = "X-Other";
+    assert(http::content_length_in_range(&no_sep, 0, no_sep.len()) == -1, "range missing content-length");
+    let neg = "POST / HTTP/1.1\r\nContent-Length: -3\r\n\r\n";
+    assert(http::content_length_in_range(&neg, 0, neg.len()) == -1, "range negative content-length");
+    let bad = "POST / HTTP/1.1\r\nContent-Length: 12x\r\n\r\n";
+    assert(http::content_length_in_range(&bad, 0, bad.len()) == -1, "range invalid content-length");
+    let plus = "POST / HTTP/1.1\r\nContent-Length: +7\r\n\r\n";
+    assert(http::content_length_in_range(&plus, 0, plus.len()) == 7, "range plus content-length");
+
+    let headers_block = "Host: example.com\r\nContent-Length: 5\r\n";
+    assert(http::header_get_in_range(&headers_block, 0, headers_block.len(), &cl) == "5", "range header on snippet");
+    let lt = "x";
+    let no_match = http::is_chunked_headers_in_range(&no_sep, 0, no_sep.len());
+    assert(!no_match, "range chunked false without header");
+
+    let req = "POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhelloEXTRA";
+    assert(ok_text(http::request_body(&req), "body length slice") == "hello", "request body content-length slice");
+    let req_nolen = "POST /p HTTP/1.1\r\nHost: h\r\n\r\nall-body";
+    assert(ok_text(http::request_body(&req_nolen), "body without length") == "all-body", "request body without content-length");
+    let req_chunked = "POST /p HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    assert(ok_text(http::request_body(&req_chunked), "chunked request body") == "hello", "request body chunked decode");
+    let req_nosep = "GET /p HTTP/1.1\r\nHost: h";
+    assert(ok_text(http::request_body(&req_nosep), "body no separator") == "", "request body without separator");
+    let hdrs = http::request_headers(&req);
+    assert(hdrs == "Host: h\r\nContent-Length: 5", "request headers block");
+    let lf_req = "GET /lf HTTP/1.1\nHost: h\n\nbody";
+    assert(http::request_headers(&lf_req) == "Host: h", "request headers LF-only");
+    assert(ok_text(http::request_body(&lf_req), "lf request body") == "body", "request body LF-only");
+
+    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-A: 1\r\n\r\nbodyEXTRA";
+    assert(ok_text(http::response_body(&resp), "response body slice") == "body", "response body content-length slice");
+    let resp_chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\n\r\n";
+    assert(ok_text(http::response_body(&resp_chunked), "chunked response body") == "Wiki", "response body chunked decode");
+    assert(http::response_headers(&resp) == "Content-Length: 4\r\nX-A: 1", "response headers block");
+    let resp_nolen = "HTTP/1.1 200 OK\r\nX-A: 1\r\n\r\nall";
+    assert(ok_text(http::response_body(&resp_nolen), "response body no length") == "all", "response body without content-length");
+    let unused = http::header_get(&headers_block, &cl);
+    assert(unused == "5", "header_get unchanged");
 }
