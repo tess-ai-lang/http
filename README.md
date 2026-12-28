@@ -14,6 +14,18 @@
 - **协议边界**：支持 HTTP/1.1 的 `http` 明文与 `https` TLS；其它协议返回 `unsupported scheme`
 - **运行库依赖（HTTPS）**：OpenSSL 3——Windows 需 `libssl-3-x64.dll`、`libcrypto-3-x64.dll`（宿主 exe 同目录或 PATH）；POSIX 需 `libssl.so.3`、`libcrypto.so.3`。CA 查找顺序：OpenSSL 默认路径 / `SSL_CERT_FILE` / 相对于已加载 OpenSSL DLL 的 `..\etc\ssl\cert.pem` 等 / Git for Windows 常见路径（POSIX 另试 `/etc/ssl/certs/ca-certificates.crt` 等）
 
+## 修复（0.2.1）
+
+- 背景：报告 `tailor/doc/报告/20261229/tailor-search超时与静默无输出根因分析报告.md` 定位到两处缺陷：
+  1. **TLS FFI 32 位返回值零扩展导致崩溃**：OpenSSL `SSL_read`/`SSL_write` 失败返回 `-1`；Tess `extern` 仅支持 64 位 `Int` 返回，Windows x64 下 32 位返回值只保证 EAX（高 32 位清零），`rc` 变成 `0x00000000FFFFFFFF`（4294967295）。`tls.tess::impl_read` 的 `rc > 0` 误判为成功读取并调用 `buffer_to_bytes(buf, rc)` 越界读取 8192 字节缓冲区，触发访问违例（退出码 139 / `0xC0000005`，静默无输出）；`SSL_write` 失败亦被当成成功写入。
+  2. **Windows 非阻塞 connect 错误分类缺陷**：`tls_win.tess` 的 connect 等待只监听 `writefds`，Windows 下连接被拒只在 `exceptfds` 就绪，导致拒绝连接拖满超时并统一误报 `timeout: connect timed out`；多地址未共享总超时预算。
+- 修复内容：
+  - `tls_common.tess` 新增 `sign_extend_i32(value)` 与 `io_bounds_message(context, returned, limit)`；`tls_win.tess` / `tls_posix.tess` 对所有返回 C `int` 的 extern 调用（`SSL_*`、`SSL_CTX_*`、`X509_VERIFY_PARAM_set1_ip_asc`、`connect`、`select`/`poll`、`getsockopt`/`setsockopt`、`ioctlsocket`/`ioctl`、`getaddrinfo`、`WSAStartup`/`WSAGetLastError`、`clock_gettime` 等）统一做 32 位符号扩展（Windows `socket` 返回 64 位 `SOCKET`，不做扩展）；
+  - `tls.tess::impl_read` 增加 `rc <= max_len` 上限校验、`impl_write_all` 增加 `rc <= total - offset` 上限校验，异常返回值返回 `tls: read failed` / `tls: write failed` 而非越界访问；
+  - `tls_win.tess` 新增 `select_connect_wait`（同时监听 `writefds` 与 `exceptfds`），就绪后读取 `SO_ERROR` 返回真实错误类别（`connection refused:` / `network unreachable:` 等）；`tls_win.tess` / `tls_posix.tess` 的 `tcp_connect` 对多地址共享总超时预算；
+  - 静态合并的 `tess_net` 依赖升级 0.1.3 → 0.1.4（`libs/tess.net.0.1.4.tlb`）：net 0.1.4 对 `send`/`recv`/`sendto`/`select` 等返回值做符号扩展与上下界校验、Windows connect 等待监听 `exceptfds`、`tcp_connect_timeout` 共享总超时预算。
+- 验证：本地自签证书 HTTPS 服务正常响应返回 `HTTP 200 OK`；完成握手后服务端沉默（读超时）返回 `error: timeout: tls read timed out`、退出码 1，不再崩溃/无输出。`tests/tls_common_test.tess` 覆盖 `sign_extend_i32` 边界值；`tests/http_plugin_smoke.tess` 校验 HTTPS 连接失败错误类别。
+
 ## 内存与释放优化（0.1.4）
 
 - 报告 `tailor-server/output/memory/memory-leak-report-root-path-0.1.3.md` 指出：Tess 无 GC、ARC 未释放的内存在进程存活期间单调增长；每次请求固定残留主要来自宿主↔插件导出边界（每请求 8 次调用）、插件内 `build_response`/`compose_response` 的中间 String 拼接、`request_method`/`request_path` 重复复制，以及 `tess_net` 流句柄控制块 40 B/连接未释放。本插件 0.1.4 完成插件侧可处理部分：
@@ -85,7 +97,7 @@ match (tess_http::buffer_free(buf)) {
 
 `client.tess` / `server.tess` 通过 `import plugin::tess_net;` 依赖 Tess.Net 插件，根 `tess.toml` 以 `[plugins.tess_net]`（`export = "static"`）声明依赖，`build.ps1` 在构建时：
 
-1. 读取 `tess.net` `.tlb`（默认 `libs/tess.net.0.1.3.tlb`）；
+1. 读取 `tess.net` `.tlb`（默认 `libs/tess.net.0.1.4.tlb`）；
 2. 将其复制到临时暂存目录 `libs/`，并写入仅含 `[plugins.tess_net]` 的暂存清单；
 3. 执行 `tessc build --plugin-mode=dynamic`，由 tessc 将 net 源码以 `export = "static"` 合并进 HTTP 插件（归档内 `src/deps/tess_net/`）；
 4. 产出**自包含**的 `tess.http.<version>.tlb`——宿主只需声明 `tess_http`，无需再声明 `tess_net`。
@@ -99,7 +111,7 @@ TLS 采用 OpenSSL 3 `extern` FFI，同样按平台切换后端源码：默认�
 ```text
 VERSION                       版本号（以 tess.toml 与 src/http/tess.http.tess 为准）
 tess.toml                     仓库根 L2 插件清单（[package]/[lib]/[lib.exports]/[build]/[plugins.tess_http]/[plugins.tess_net]）
-libs/tess.net.0.1.3.tlb       Tess.Net 插件库依赖（[plugins.tess_net] 静态合并来源）
+libs/tess.net.0.1.4.tlb       Tess.Net 插件库依赖（[plugins.tess_net] 静态合并来源）
 build.ps1                     打包脚本：暂存源码与 net .tlb → tessc build 产出 dist/tess.http.<version>.tlb（逐步打印原始命令）
 src/http/
   tess.http.tess              插件根模块与扁平导出层（[lib] root 与 .tlb 入口，含版本/平台字面量）
@@ -111,9 +123,10 @@ src/http/
   tls_posix.tess              TLS POSIX 后端（libssl.so.3 + libc，POSIX 构建时替换 tls_win.tess）
   server.tess                 服务端辅助（监听/接受/读请求/写响应/关闭）
 dist/
-  tess.http.0.2.0.tlb         插件专用库（不纳入 Git）
+  tess.http.0.2.1.tlb         插件专用库（不纳入 Git）
 tests/
   http_protocol_test.tess     纯协议层单元测试（tessc test，直接导入源码）
+  tls_common_test.tess        TLS 公共辅助纯函数测试（tessc test：sign_extend_i32 / io_bounds_message）
   http_plugin_smoke.tess      插件导出层冒烟校验程序（tessc run，离线）
   http_https_live.tess        HTTPS 联网实测（tessc run，需外网与 OpenSSL 3 运行时）
 examples/
@@ -121,7 +134,7 @@ examples/
   build.ps1                   示例构建脚本
   src/main.tess               单入口示例宿主（url-encode / url-decode / parse-url / status / get / https-get / serve / demo）
   README.md                   示例运行说明
-  libs/tess.http.0.2.0.tlb    插件专用库副本（build.ps1 -OutputDir examples/libs 产出，随仓库跟踪）
+  libs/tess.http.0.2.1.tlb    插件专用库副本（build.ps1 -OutputDir examples/libs 产出，随仓库跟踪）
 ```
 
 ## 构建 `.tlb`
@@ -139,13 +152,13 @@ powershell -File build.ps1
 | `-SourceDir` | `src/http` | HTTP 插件源码目录 |
 | `-OutputDir` | `dist` | 产物输出目录（相对仓库根） |
 | `-Platform` | 宿主平台 | `win`（win-x64）或 `posix`（posix-x64）；需提供对应目标的 net `.tlb` |
-| `-NetTlb` | `libs/tess.net.0.1.3.tlb` | 作为 `[plugins.tess_net]` 静态依赖的 `tess.net` `.tlb` 路径 |
+| `-NetTlb` | `libs/tess.net.0.1.4.tlb` | 作为 `[plugins.tess_net]` 静态依赖的 `tess.net` `.tlb` 路径 |
 
 POSIX 目标需先构建 posix 版 net `.tlb`，再通过 `-NetTlb` 指定给 HTTP 插件构建：
 
 ```powershell
 pwsh -File ../net/deploy/build.ps1 -Platform posix -OutputDir dist
-pwsh -File build.ps1 -Platform posix -NetTlb ../net/dist/tess.net.0.1.3.tlb
+pwsh -File build.ps1 -Platform posix -NetTlb ../net/dist/tess.net.0.1.4.tlb
 ```
 
 产物：`dist/tess.http.<version>.tlb`，归档内 `tlb.json` 的 `alias = "tess_http"`、`target` 与所选平台一致，`deps` 含静态合并的 `tess_net`。
@@ -163,7 +176,7 @@ version = "0.1.0"
 plugin-mode = "static"
 
 [plugins.tess_http]
-tlb = "tess.http.0.2.0.tlb"   # 相对清单目录，不得含 ..
+tlb = "tess.http.0.2.1.tlb"   # 相对清单目录，不得含 ..
 ```
 
 宿主源码：
@@ -189,6 +202,9 @@ fn main() -> Result<Unit, Error> {
 ```bash
 # 纯协议层单元测试（无需构建 tlb）
 tessc test tests/http_protocol_test.tess
+
+# TLS 公共辅助纯函数测试（无需构建 tlb）
+tessc test tests/tls_common_test.tess
 
 # 构建插件 tlb 后运行导出层冒烟校验（仓库根目录）
 tessc run tests/http_plugin_smoke.tess
@@ -217,7 +233,7 @@ examples\dist\tess_http_examples.exe https-get https://example.com/ 15000
 | --- | --- | --- |
 | `package_name()` / `package_version()` / `package_platform()` | `String` | 包名 `tess.http`、版本、目标平台（`win-x64`/`posix-x64`） |
 | `default_timeout_ms()` / `max_response_size()` | `Int` | 默认超时 10000、响应缓冲上限 16777216 |
-| `default_user_agent()` | `String` | `tess.http/0.2.0` |
+| `default_user_agent()` | `String` | `tess.http/0.2.1` |
 | `is_error_kind(message, kind)` | `Bool` | 错误消息是否属于指定类别前缀 |
 | `is_timeout` / `is_invalid_argument` / `is_protocol_error` / `is_unsupported_scheme` / `is_tls` / `is_closed` / `is_connection_refused` | `Bool` | 常用错误类别判定 |
 

@@ -236,6 +236,10 @@ fn is_tls_msg(t: String) -> Bool {
     return expect_bool(tess_http::is_tls(&t), "is_tls");
 }
 
+fn is_refused_msg(t: String) -> Bool {
+    return expect_bool(tess_http::is_connection_refused(&t), "is_connection_refused");
+}
+
 fn is_unsupported_msg(t: String) -> Bool {
     return expect_bool(tess_http::is_unsupported_scheme(&t), "is_unsupported_scheme");
 }
@@ -335,11 +339,11 @@ fn native_ascii_text(ptr: Int, len: Int) -> String {
 
 fn check_metadata() -> Unit {
     assert(expect_text(tess_http::package_name(), "package_name") == "tess.http", "package name");
-    assert(expect_text(tess_http::package_version(), "package_version") == "0.2.0", "package version");
+    assert(expect_text(tess_http::package_version(), "package_version") == "0.2.1", "package version");
     assert(expect_text(tess_http::package_platform(), "package_platform").contains("x64"), "package platform");
     assert(expect_int(tess_http::default_timeout_ms(), "default_timeout_ms") == 10000, "default timeout");
     assert(expect_int(tess_http::max_response_size(), "max_response_size") == 16777216, "max response size");
-    assert(expect_text(tess_http::default_user_agent(), "default_user_agent") == "tess.http/0.2.0", "user agent");
+    assert(expect_text(tess_http::default_user_agent(), "default_user_agent") == "tess.http/0.2.1", "user agent");
     return;
 }
 
@@ -401,7 +405,7 @@ fn check_errors() -> Unit {
 
     let https_refused = expect_text_err(get("https://127.0.0.1:1/", "", 1000), "https get refused");
     assert(!is_unsupported_msg(https_refused), "https scheme accepted");
-    assert(https_refused.len() > 0, "https refused detail");
+    assert(is_refused_msg(https_refused) || is_timeout_msg(https_refused), "https refused classified: " + https_refused);
 
     let https_nohost = expect_text_err(request_url("GET", "https:///path", "", "", 1000), "https no host");
     assert(is_invalid_arg_msg(https_nohost), "https requires host");
@@ -413,7 +417,7 @@ fn check_errors() -> Unit {
         }
         case err(e) => {
             assert(!is_unsupported_msg(e.message), "tls_connect scheme accepted");
-            assert(e.message.len() > 0, "tls_connect error detail");
+            assert(is_refused_msg(e.message) || is_timeout_msg(e.message), "tls_connect classified: " + e.message);
         }
     }
     tls_close(0);

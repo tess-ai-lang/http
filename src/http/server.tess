@@ -1,6 +1,6 @@
 // Tess.Http 服务端辅助模块（基于 Tess.Net 流与监听器 API）
 //
-// 依赖：plugin::tess_net（libs/tess.net.0.1.3.tlb，export = "static"；关闭后句柄失效）。
+// 依赖：plugin::tess_net（libs/tess.net.0.1.4.tlb，export = "static"；关闭后句柄失效）。
 // 提供 HTTP/1.1 服务端常见操作：监听、接受连接、读取请求（头 + Content-Length/chunked 请求体）、
 // 写响应与关闭，所有接口均返回 Result 或 Unit，便于宿主编写最小 HTTP 服务。
 // 0.1.2 起读请求走 tess_net 文本直通（写响应走 tess_net::stream_write_all_text），

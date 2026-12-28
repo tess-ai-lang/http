@@ -126,6 +126,22 @@ pub fn error_message(kind: String, detail: String) -> String {
     return kind + ": " + detail;
 }
 
+/// 将 C int（32 位有符号）返回值还原为有符号 Int。
+/// Windows x64 下 32 位返回值只保证 EAX，高 32 位被清零，失败返回的 -1 会变成 4294967295，
+/// 若直接按长度/负值判断会把错误当成成功，必须逐处归一化。
+pub fn sign_extend_i32(value: Int) -> Int {
+    let low = value & 0xFFFFFFFF;
+    if ((low & 0x80000000) != 0) {
+        return low - 0x100000000;
+    }
+    return low;
+}
+
+/// 构造原生调用返回值越界错误消息（如 recv/SSL_read 返回超过缓冲区容量）。
+pub fn io_bounds_message(context: String, returned: Int, limit: Int) -> String {
+    return error_message("socket error", format("{} returned {} bytes for buffer of {} bytes", context, returned, limit));
+}
+
 /// 构造超时错误消息。
 pub fn timeout_message(context: String) -> String {
     return "timeout: " + context + " timed out";

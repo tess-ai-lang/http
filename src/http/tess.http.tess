@@ -53,7 +53,7 @@ pub fn package_name() -> String {
 
 /// 组件包版本（本文件内直接维护）。
 pub fn package_version() -> String {
-    return "0.2.0";
+    return "0.2.1";
 }
 
 /// 组件包目标平台（本文件内直接维护）。
@@ -73,7 +73,7 @@ pub fn max_response_size() -> Int {
 
 /// 默认 User-Agent 值。
 pub fn default_user_agent() -> String {
-    return "tess.http/0.2.0";
+    return "tess.http/0.2.1";
 }
 
 // ---- 导出：错误判定 ----

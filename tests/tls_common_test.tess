@@ -1,0 +1,31 @@
+// Tess.Http TLS 公共辅助纯函数测试（仓库根目录运行：tessc test tests/tls_common_test.tess）
+// 直接导入源码模块，不依赖 extern 符号与插件清单。
+
+import "../src/http/tls_common.tess" as common;
+
+fn test_sign_extend() -> Unit {
+    assert(common::sign_extend_i32(0) == 0, "sign_extend 0");
+    assert(common::sign_extend_i32(1) == 1, "sign_extend 1");
+    assert(common::sign_extend_i32(8192) == 8192, "sign_extend positive small");
+    assert(common::sign_extend_i32(2147483647) == 2147483647, "sign_extend i32 max");
+    assert(common::sign_extend_i32(2147483648) == -2147483648, "sign_extend i32 min");
+    assert(common::sign_extend_i32(4294967295) == -1, "sign_extend -1 zero extended");
+    assert(common::sign_extend_i32(4294967294) == -2, "sign_extend -2 zero extended");
+    assert(common::sign_extend_i32(-1) == -1, "sign_extend -1 stays");
+    assert(common::sign_extend_i32(0x00000000FFFFFFFF) == -1, "sign_extend full mask");
+    return;
+}
+
+fn test_io_bounds_message() -> Unit {
+    let msg = common::io_bounds_message("recv", 4294967295, 8192);
+    assert(msg == "socket error: recv returned 4294967295 bytes for buffer of 8192 bytes", "io bounds message");
+    return;
+}
+
+test "tls_common sign_extend_i32" {
+    test_sign_extend();
+}
+
+test "tls_common io_bounds_message" {
+    test_io_bounds_message();
+}

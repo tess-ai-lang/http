@@ -186,6 +186,10 @@ pub fn impl_read(handle: Int, max_len: Int, timeout_ms: Int) -> Result<[UInt8], 
         backend::ssl_clear_errors();
         let rc = backend::ssl_read(ssl, buf, max_len);
         if (rc > 0) {
+            if (rc > max_len) {
+                backend::free_mem(buf);
+                return err(Error::new(tls_message(format("read failed: invalid byte count {}", rc))));
+            }
             let out = common::buffer_to_bytes(buf, rc);
             backend::free_mem(buf);
             return ok(out);
@@ -248,6 +252,10 @@ pub fn impl_write_all(handle: Int, data: &[UInt8], timeout_ms: Int) -> Result<In
         backend::ssl_clear_errors();
         let rc = backend::ssl_write(ssl, buf + offset, total - offset);
         if (rc > 0) {
+            if (rc > total - offset) {
+                backend::free_mem(buf);
+                return err(Error::new(tls_message(format("write failed: invalid byte count {}", rc))));
+            }
             offset = offset + rc;
             continue;
         }

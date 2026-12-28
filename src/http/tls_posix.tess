@@ -148,7 +148,7 @@ pub fn now_ms() -> Int {
     }
     var rc: Int = 0;
     unsafe {
-        rc = clock_gettime(CLOCK_MONOTONIC, ts);
+        rc = common::sign_extend_i32(clock_gettime(CLOCK_MONOTONIC, ts));
     };
     var ms: Int = 0;
     if (rc == 0) {
@@ -259,7 +259,7 @@ pub fn sock_error_message(context: String, code: Int) -> String {
 
 pub fn net_start() -> Result<Unit, Error> {
     unsafe {
-        signal(SIGPIPE, SIG_IGN);
+        common::sign_extend_i32(signal(SIGPIPE, SIG_IGN));
     };
     return ok(());
 }
@@ -285,7 +285,7 @@ fn set_blocking_mode(sock: Int, blocking: Bool) -> Result<Unit, Error> {
     common::store_u32_le(arg, 0, flag);
     var rc: Int = 0;
     unsafe {
-        rc = ioctl(sock, FIONBIO, arg);
+        rc = common::sign_extend_i32(ioctl(sock, FIONBIO, arg));
     };
     free_mem(arg);
     if (rc != 0) {
@@ -317,7 +317,7 @@ fn poll_wait(sock: Int, want_read: Bool, timeout_ms: Int) -> Int {
     common::store_u16_le(pfd, 4, events);
     var rc: Int = 0;
     unsafe {
-        rc = poll(pfd, 1, timeout_ms);
+        rc = common::sign_extend_i32(poll(pfd, 1, timeout_ms));
     };
     if (rc < 0) {
         let code = last_errno();
@@ -346,8 +346,8 @@ pub fn sock_set_timeouts(sock: Int, timeout_ms: Int) -> Unit {
     common::store_i64_at(tv, 0, ms / 1000);
     common::store_i64_at(tv, 8, (ms % 1000) * 1000);
     unsafe {
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, tv, 16);
-        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, tv, 16);
+        common::sign_extend_i32(setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, tv, 16));
+        common::sign_extend_i32(setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, tv, 16));
     };
     free_mem(tv);
     return;
@@ -357,7 +357,7 @@ fn connect_with_timeout(sock: Int, addr_ptr: Int, addr_len: Int, timeout_ms: Int
     if (timeout_ms < 0) {
         var rc: Int = 0;
         unsafe {
-            rc = connect(sock, addr_ptr, addr_len);
+            rc = common::sign_extend_i32(connect(sock, addr_ptr, addr_len));
         };
         if (rc == 0) {
             return ok(());
@@ -367,7 +367,7 @@ fn connect_with_timeout(sock: Int, addr_ptr: Int, addr_len: Int, timeout_ms: Int
     set_blocking_mode(sock, false)?;
     var rc: Int = 0;
     unsafe {
-        rc = connect(sock, addr_ptr, addr_len);
+        rc = common::sign_extend_i32(connect(sock, addr_ptr, addr_len));
     };
     if (rc == 0) {
         set_blocking_quiet(sock, true);
@@ -398,7 +398,7 @@ fn connect_with_timeout(sock: Int, addr_ptr: Int, addr_len: Int, timeout_ms: Int
     common::store_u32_le(lenbuf, 0, 4);
     var grc: Int = 0;
     unsafe {
-        grc = getsockopt(sock, SOL_SOCKET, SO_ERROR, val, lenbuf);
+        grc = common::sign_extend_i32(getsockopt(sock, SOL_SOCKET, SO_ERROR, val, lenbuf));
     };
     var so_err: Int = 0;
     if (grc == 0) {
@@ -442,7 +442,7 @@ pub fn tcp_connect(host: String, port: Int, timeout_ms: Int) -> Result<Int, Erro
     common::write_cstr(service, format("{}", port));
     var rc: Int = 0;
     unsafe {
-        rc = getaddrinfo(node, service, hints, out);
+        rc = common::sign_extend_i32(getaddrinfo(node, service, hints, out));
     };
     if (rc != 0) {
         let msg = map_eai("getaddrinfo", rc);
@@ -455,32 +455,49 @@ pub fn tcp_connect(host: String, port: Int, timeout_ms: Int) -> Result<Int, Erro
     let head = common::load_i64_at(out, 0);
     var entry = head;
     var last_err = common::error_message("host not found", "no usable address");
-    while (entry != 0) {
+    var budget_exhausted = false;
+    var deadline = -1;
+    if (timeout_ms >= 0) {
+        deadline = now_ms() + timeout_ms;
+    }
+    while (entry != 0 && !budget_exhausted) {
         let fam = common::load_u32_le(entry, 4);
         let stype = common::load_u32_le(entry, 8);
         let proto = common::load_u32_le(entry, 12);
         let addr_len = common::load_u32_le(entry, 16);
         let addr_ptr = common::load_i64_at(entry, 24);
-        var sock: Int = 0;
-        unsafe {
-            sock = socket(fam, stype, proto);
-        };
-        if (sock >= 0) {
-            let attempt = connect_with_timeout(sock, addr_ptr, addr_len, timeout_ms);
-            match (attempt) {
-                case ok(_) => {
-                    unsafe {
-                        freeaddrinfo(head);
-                    };
-                    free_mem(hints);
-                    free_mem(out);
-                    free_mem(service);
-                    free_mem(node);
-                    return ok(sock);
-                }
-                case err(e) => {
-                    last_err = e.message;
-                    sock_close(sock);
+        var attempt_ms = timeout_ms;
+        if (deadline >= 0) {
+            let remaining = deadline - now_ms();
+            if (remaining < 0) {
+                last_err = common::timeout_message("connect");
+                budget_exhausted = true;
+            } else {
+                attempt_ms = remaining;
+            }
+        }
+        if (!budget_exhausted) {
+            var sock: Int = 0;
+            unsafe {
+                sock = common::sign_extend_i32(socket(fam, stype, proto));
+            };
+            if (sock >= 0) {
+                let attempt = connect_with_timeout(sock, addr_ptr, addr_len, attempt_ms);
+                match (attempt) {
+                    case ok(_) => {
+                        unsafe {
+                            freeaddrinfo(head);
+                        };
+                        free_mem(hints);
+                        free_mem(out);
+                        free_mem(service);
+                        free_mem(node);
+                        return ok(sock);
+                    }
+                    case err(e) => {
+                        last_err = e.message;
+                        sock_close(sock);
+                    }
                 }
             }
         }
@@ -539,7 +556,7 @@ fn try_load_verify_file(ctx: Int, path: String) -> Bool {
     common::write_cstr(file_cstr, path);
     var rc: Int = 0;
     unsafe {
-        rc = SSL_CTX_load_verify_locations(ctx, file_cstr, 0);
+        rc = common::sign_extend_i32(SSL_CTX_load_verify_locations(ctx, file_cstr, 0));
     };
     free_mem(file_cstr);
     return rc == 1;
@@ -549,7 +566,7 @@ fn load_ca_store(ctx: Int) -> Result<Unit, Error> {
     var loaded = false;
     var default_rc: Int = 0;
     unsafe {
-        default_rc = SSL_CTX_set_default_verify_paths(ctx);
+        default_rc = common::sign_extend_i32(SSL_CTX_set_default_verify_paths(ctx));
     };
     if (default_rc == 1) {
         loaded = true;
@@ -629,7 +646,7 @@ pub fn ssl_new_verified(ctx: Int, sock: Int, host: String) -> Result<Int, Error>
     }
     var fd_rc: Int = 0;
     unsafe {
-        fd_rc = SSL_set_fd(ssl, sock);
+        fd_rc = common::sign_extend_i32(SSL_set_fd(ssl, sock));
     };
     if (fd_rc != 1) {
         unsafe {
@@ -654,7 +671,7 @@ pub fn ssl_new_verified(ctx: Int, sock: Int, host: String) -> Result<Int, Error>
         var ip_rc: Int = 0;
         if (param != 0) {
             unsafe {
-                ip_rc = X509_VERIFY_PARAM_set1_ip_asc(param, host_cstr);
+                ip_rc = common::sign_extend_i32(X509_VERIFY_PARAM_set1_ip_asc(param, host_cstr));
             };
         }
         free_mem(host_cstr);
@@ -667,12 +684,12 @@ pub fn ssl_new_verified(ctx: Int, sock: Int, host: String) -> Result<Int, Error>
     } else {
         var host_rc: Int = 0;
         unsafe {
-            host_rc = SSL_set1_host(ssl, host_cstr);
+            host_rc = common::sign_extend_i32(SSL_set1_host(ssl, host_cstr));
         };
         var sni_rc: Int = 0;
         if (host_rc == 1) {
             unsafe {
-                sni_rc = SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, host_cstr);
+                sni_rc = common::sign_extend_i32(SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, host_cstr));
             };
         }
         free_mem(host_cstr);
@@ -698,7 +715,7 @@ pub fn ssl_free(ssl: Int) -> Unit {
 pub fn ssl_connect(ssl: Int) -> Int {
     var rc: Int = 0;
     unsafe {
-        rc = SSL_connect(ssl);
+        rc = common::sign_extend_i32(SSL_connect(ssl));
     };
     return rc;
 }
@@ -706,7 +723,7 @@ pub fn ssl_connect(ssl: Int) -> Int {
 pub fn ssl_read(ssl: Int, buffer: Int, len: Int) -> Int {
     var rc: Int = 0;
     unsafe {
-        rc = SSL_read(ssl, buffer, len);
+        rc = common::sign_extend_i32(SSL_read(ssl, buffer, len));
     };
     return rc;
 }
@@ -714,7 +731,7 @@ pub fn ssl_read(ssl: Int, buffer: Int, len: Int) -> Int {
 pub fn ssl_write(ssl: Int, buffer: Int, len: Int) -> Int {
     var rc: Int = 0;
     unsafe {
-        rc = SSL_write(ssl, buffer, len);
+        rc = common::sign_extend_i32(SSL_write(ssl, buffer, len));
     };
     return rc;
 }
@@ -722,7 +739,7 @@ pub fn ssl_write(ssl: Int, buffer: Int, len: Int) -> Int {
 pub fn ssl_get_error(ssl: Int, ret: Int) -> Int {
     var code: Int = 0;
     unsafe {
-        code = SSL_get_error(ssl, ret);
+        code = common::sign_extend_i32(SSL_get_error(ssl, ret));
     };
     return code;
 }
@@ -730,7 +747,7 @@ pub fn ssl_get_error(ssl: Int, ret: Int) -> Int {
 pub fn ssl_shutdown(ssl: Int) -> Unit {
     if (ssl != 0) {
         unsafe {
-            SSL_shutdown(ssl);
+            common::sign_extend_i32(SSL_shutdown(ssl));
         };
     }
     return;
