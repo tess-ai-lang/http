@@ -14,6 +14,11 @@
 - **协议边界**：支持 HTTP/1.1 的 `http` 明文与 `https` TLS；其它协议返回 `unsupported scheme`
 - **运行库依赖（HTTPS）**：OpenSSL 3——Windows 需 `libssl-3-x64.dll`、`libcrypto-3-x64.dll`（宿主 exe 同目录或 PATH）；POSIX 需 `libssl.so.3`、`libcrypto.so.3`。CA 查找顺序：OpenSSL 默认路径 / `SSL_CERT_FILE` / 相对于已加载 OpenSSL DLL 的 `..\etc\ssl\cert.pem` 等 / Git for Windows 常见路径（POSIX 另试 `/etc/ssl/certs/ca-certificates.crt` 等）
 
+## 版本（0.2.2）
+
+- 版本号升级至 `0.2.2`：`package_version` / `default_user_agent`（`tess.http/0.2.2`）、`VERSION`、`tess.toml`、示例清单与冒烟测试断言同步更新。
+- 根 `tess.toml` 改用 `plugins_dir = "~/.tailor/plugins/"` 解析 `tess_net` 依赖（`tess.net/0.1.4/tess.net.0.1.4.tlb`），仓库内不再跟踪 `libs/tess.net.0.1.4.tlb`；示例产物更新为 `examples/libs/tess.http.0.2.2.tlb`。
+
 ## 修复（0.2.1）
 
 - 背景：报告 `tailor/doc/报告/20261229/tailor-search超时与静默无输出根因分析报告.md` 定位到两处缺陷：
@@ -123,7 +128,7 @@ src/http/
   tls_posix.tess              TLS POSIX 后端（libssl.so.3 + libc，POSIX 构建时替换 tls_win.tess）
   server.tess                 服务端辅助（监听/接受/读请求/写响应/关闭）
 dist/
-  tess.http.0.2.1.tlb         插件专用库（不纳入 Git）
+  tess.http.0.2.2.tlb         插件专用库（不纳入 Git）
 tests/
   http_protocol_test.tess     纯协议层单元测试（tessc test，直接导入源码）
   tls_common_test.tess        TLS 公共辅助纯函数测试（tessc test：sign_extend_i32 / io_bounds_message）
@@ -134,7 +139,7 @@ examples/
   build.ps1                   示例构建脚本
   src/main.tess               单入口示例宿主（url-encode / url-decode / parse-url / status / get / https-get / serve / demo）
   README.md                   示例运行说明
-  libs/tess.http.0.2.1.tlb    插件专用库副本（build.ps1 -OutputDir examples/libs 产出，随仓库跟踪）
+  libs/tess.http.0.2.2.tlb    插件专用库副本（build.ps1 -OutputDir examples/libs 产出，随仓库跟踪）
 ```
 
 ## 构建 `.tlb`
@@ -176,7 +181,7 @@ version = "0.1.0"
 plugin-mode = "static"
 
 [plugins.tess_http]
-tlb = "tess.http.0.2.1.tlb"   # 相对清单目录，不得含 ..
+tlb = "tess.http.0.2.2.tlb"   # 相对清单目录，不得含 ..
 ```
 
 宿主源码：
@@ -233,7 +238,7 @@ examples\dist\tess_http_examples.exe https-get https://example.com/ 15000
 | --- | --- | --- |
 | `package_name()` / `package_version()` / `package_platform()` | `String` | 包名 `tess.http`、版本、目标平台（`win-x64`/`posix-x64`） |
 | `default_timeout_ms()` / `max_response_size()` | `Int` | 默认超时 10000、响应缓冲上限 16777216 |
-| `default_user_agent()` | `String` | `tess.http/0.2.1` |
+| `default_user_agent()` | `String` | `tess.http/0.2.2` |
 | `is_error_kind(message, kind)` | `Bool` | 错误消息是否属于指定类别前缀 |
 | `is_timeout` / `is_invalid_argument` / `is_protocol_error` / `is_unsupported_scheme` / `is_tls` / `is_closed` / `is_connection_refused` | `Bool` | 常用错误类别判定 |
 

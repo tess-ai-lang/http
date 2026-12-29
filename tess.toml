@@ -1,7 +1,7 @@
 [package]
 plugins_dir = "~/.tailor/plugins/"
 name = "tess_http"
-version = "0.2.1"
+version = "0.2.2"
 
 [lib]
 kind = "cdylib"
@@ -108,7 +108,7 @@ client_read_response_into = { symbol = "tess_http_client_read_response_into" }
 plugin-mode = "static"
 
 [plugins.tess_http]
-tlb = "dist/tess.http.0.2.1.tlb"
+tlb = "dist/tess.http.0.2.2.tlb"
 
 [plugins.tess_net]
 tlb = "tess.net/0.1.4/tess.net.0.1.4.tlb"

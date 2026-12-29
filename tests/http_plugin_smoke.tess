@@ -339,11 +339,11 @@ fn native_ascii_text(ptr: Int, len: Int) -> String {
 
 fn check_metadata() -> Unit {
     assert(expect_text(tess_http::package_name(), "package_name") == "tess.http", "package name");
-    assert(expect_text(tess_http::package_version(), "package_version") == "0.2.1", "package version");
+    assert(expect_text(tess_http::package_version(), "package_version") == "0.2.2", "package version");
     assert(expect_text(tess_http::package_platform(), "package_platform").contains("x64"), "package platform");
     assert(expect_int(tess_http::default_timeout_ms(), "default_timeout_ms") == 10000, "default timeout");
     assert(expect_int(tess_http::max_response_size(), "max_response_size") == 16777216, "max response size");
-    assert(expect_text(tess_http::default_user_agent(), "default_user_agent") == "tess.http/0.2.1", "user agent");
+    assert(expect_text(tess_http::default_user_agent(), "default_user_agent") == "tess.http/0.2.2", "user agent");
     return;
 }
 
